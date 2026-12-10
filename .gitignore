@@ -1,0 +1,12 @@
+# Build outputs & local runtime config
+*.exe
+*.pdb
+*.ini
+*.log
+
+# IDE / Editor
+.vs/
+*.user
+*.suo
+bin/
+obj/
