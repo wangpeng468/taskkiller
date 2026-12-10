@@ -9,9 +9,9 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("TaskKiller")]
 [assembly: AssemblyDescription("轻量级 Windows 桌面进程定位与清理工具")]
 [assembly: AssemblyProduct("TaskKiller")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
-[assembly: AssemblyInformationalVersion("V1.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyInformationalVersion("V1.1")]
 
 namespace XTaskKiller
 {
@@ -20,9 +20,34 @@ namespace XTaskKiller
         [STAThread]
         private static int Main(string[] args)
         {
+            TrayCommand trayCommand;
+            if (args.Length > 0 && TrayHandoff.TryParse(args[0], out trayCommand))
+            {
+                try
+                {
+                    using (var handoff = new TrayHandoff())
+                    {
+                        return RunMainForm(trayCommand, handoff);
+                    }
+                }
+                catch (IOException)
+                {
+                    return 1;
+                }
+                catch (System.ComponentModel.Win32Exception)
+                {
+                    return 1;
+                }
+            }
+
             if (args.Length > 0 && string.Equals(args[0], "--self-test", StringComparison.OrdinalIgnoreCase))
             {
                 return RunSelfTest();
+            }
+            if (args.Length > 0 && string.Equals(args[0], "--probe-taskbar", StringComparison.OrdinalIgnoreCase))
+            {
+                ProcessInspector.EnableDpiAwareness();
+                return RunTaskbarProbe();
             }
             if (args.Length > 0 && string.Equals(args[0], "--test-parent", StringComparison.OrdinalIgnoreCase))
             {
@@ -45,10 +70,70 @@ namespace XTaskKiller
                 return 0;
             }
 
+            return RunMainForm(TrayCommand.Show, null);
+        }
+
+        private static int RunMainForm(TrayCommand command, TrayHandoff handoff)
+        {
             ProcessInspector.EnableDpiAwareness();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+            using (var form = new MainForm(handoff == null))
+            {
+                if (handoff != null)
+                {
+                    TraySession session = handoff.ReceiveSession();
+                    if (session == null) return 1;
+                    handoff.Dispose();
+                    form.ResumeFromTray(session, command);
+                }
+
+                if (command == TrayCommand.Menu)
+                {
+                    using (var context = new ApplicationContext())
+                    {
+                        form.FormClosed += delegate { context.ExitThread(); };
+                        Application.Run(context);
+                    }
+                }
+                else
+                {
+                    Application.Run(form);
+                }
+            }
+            return 0;
+        }
+
+        private static int RunTaskbarProbe()
+        {
+            List<FolderWindowEntry> folders = TaskbarMiddleClickCloser.EnumerateOpenFolderWindows();
+            Console.WriteLine("OpenFolders=" + folders.Count);
+            foreach (FolderWindowEntry f in folders)
+            {
+                Console.WriteLine(string.Format("  Folder HWND=0x{0:X} Title='{1}'", f.Hwnd.ToInt64(), f.Title));
+            }
+            List<IntPtr> taskbars = TaskbarMiddleClickCloser.EnumerateTaskbarTopWindows();
+            Console.WriteLine("Taskbars=" + taskbars.Count);
+            foreach (IntPtr tb in taskbars)
+            {
+                var expandedFolders = new List<TaskbarMiddleClickCloser.ExpandedFolderButton>();
+                List<KeyValuePair<string, System.Drawing.Rectangle>> btns = TaskbarMiddleClickCloser.CollectButtonsFromTaskbar(tb, expandedFolders);
+                Console.WriteLine(string.Format("  Taskbar HWND=0x{0:X} Buttons={1}", tb.ToInt64(), btns.Count));
+                foreach (KeyValuePair<string, System.Drawing.Rectangle> b in btns)
+                {
+                    if (expandedFolders.Exists(button => button.Name == b.Key
+                        && button.Rect.Contains(b.Value.Left + b.Value.Width / 2, b.Value.Top + b.Value.Height / 2)))
+                    {
+                        Console.WriteLine(string.Format("    Btn '{0}' @ {1} => INDIVIDUAL EXPLORER BUTTON", b.Key, b.Value));
+                        continue;
+                    }
+                    FolderMatchResult m = TaskbarFolderMatcher.EvaluateFolderButton(b.Key, folders);
+                    string state = m.MatchedFolder != null
+                        ? ("MATCH -> 0x" + m.MatchedFolder.Hwnd.ToInt64().ToString("X"))
+                        : (string.IsNullOrEmpty(m.SkipReason) ? "IGNORE" : ("SKIP: " + m.SkipReason));
+                    Console.WriteLine(string.Format("    Btn '{0}' @ {1} => {2}", b.Key, b.Value, state));
+                }
+            }
             return 0;
         }
 
@@ -150,6 +235,19 @@ namespace XTaskKiller
                     return 1;
                 }
 
+                // Verify recursive ancestry chain lookup from grandchild -> parent -> self.
+                uint grandchildPid = descendants[0];
+                ProcessAncestryResult ancestry = ProcessInspector.InspectProcessAncestry(grandchildPid);
+                if (ancestry.Target == null || ancestry.Target.ProcessId != grandchildPid
+                    || ancestry.DirectLauncher == null || ancestry.DirectLauncher.ProcessId != parentPid
+                    || ancestry.Chain.Count < 3
+                    || !ancestry.Chain.Exists(delegate(ProcessChainNode n) { return n.ProcessId == selfPid; }))
+                {
+                    Console.Error.WriteLine("FAIL: Multi-level InspectProcessAncestry failed to trace parent and root.");
+                    try { ProcessInspector.KillProcess(parentPid, true); } catch { }
+                    return 1;
+                }
+
                 int foundCount;
                 int killedChildren = ProcessInspector.KillChildProcesses(parentPid, out foundCount, out err);
                 if (killedChildren != 1 || foundCount != 1)
@@ -208,6 +306,7 @@ namespace XTaskKiller
                     TopMost = false,
                     KillTree = true,
                     DarkTheme = true,
+                    MiddleClickCloseTaskbarFolder = false,
                     WindowX = 120,
                     WindowY = 80,
                     WindowWidth = 640,
@@ -217,7 +316,7 @@ namespace XTaskKiller
                 HotkeyHelper.SaveConfig(tmpCfg, saved);
                 AppConfig loaded = HotkeyHelper.LoadOrCreateConfig(tmpCfg);
                 if (loaded.Modifiers != parsedMod || loaded.Key != parsedKey || loaded.TopMost
-                    || !loaded.KillTree || !loaded.DarkTheme || !loaded.Maximized
+                    || !loaded.KillTree || !loaded.DarkTheme || loaded.MiddleClickCloseTaskbarFolder || !loaded.Maximized
                     || loaded.WindowX != 120 || loaded.WindowY != 80
                     || loaded.WindowWidth != 640 || loaded.WindowHeight != 420)
                 {
@@ -258,7 +357,73 @@ namespace XTaskKiller
                 try { if (File.Exists(tmpCfg)) File.Delete(tmpCfg); } catch { }
             }
 
-            Console.WriteLine("PASS: ProcessInspector, fuzzy ranking, child kill, HotkeyHelper, and config verified.");
+            // 6. Verify TaskbarFolderMatcher Option-C rules (match single ungrouped folder, path-leaf match, reject merged/generic/other apps).
+            List<FolderWindowEntry> folders = new List<FolderWindowEntry>
+            {
+                new FolderWindowEntry { Hwnd = new IntPtr(101), Title = "D:\\Workspaces\\x_taskkiller\u200E" },
+                new FolderWindowEntry { Hwnd = new IntPtr(102), Title = "下载 - 文件资源管理器" },
+                new FolderWindowEntry { Hwnd = new IntPtr(103), Title = "文件资源管理器" }
+            };
+            FolderWindowEntry m1 = TaskbarFolderMatcher.MatchSingleFolderButton("x_taskkiller - 文件资源管理器", folders);
+            FolderWindowEntry m2 = TaskbarFolderMatcher.MatchSingleFolderButton("下载 - 1 个运行窗口", folders);
+            FolderWindowEntry m3 = TaskbarFolderMatcher.MatchSingleFolderButton("文件资源管理器", folders);
+            FolderMatchResult mergedRes = TaskbarFolderMatcher.EvaluateFolderButton("文件资源管理器 - 2 个运行窗口", folders);
+            FolderWindowEntry otherApp = TaskbarFolderMatcher.MatchSingleFolderButton("Google Chrome", folders);
+            if (m1 == null || m1.Hwnd != new IntPtr(101)
+                || m2 == null || m2.Hwnd != new IntPtr(102)
+                || m3 == null || m3.Hwnd != new IntPtr(103)
+                || mergedRes.MatchedFolder != null || string.IsNullOrEmpty(mergedRes.SkipReason)
+                || otherApp != null)
+            {
+                Console.Error.WriteLine("FAIL: TaskbarFolderMatcher Option-C rules mismatch.");
+                return 1;
+            }
+            // When single named folder is open and Win10 button says generic "文件资源管理器 - 1 个运行窗口", it must match that 1 folder.
+            List<FolderWindowEntry> singleNamed = new List<FolderWindowEntry>
+            {
+                new FolderWindowEntry { Hwnd = new IntPtr(201), Title = "本地磁盘 (D:)" }
+            };
+            FolderWindowEntry singleGenericMatch = TaskbarFolderMatcher.MatchSingleFolderButton("文件资源管理器 - 1 个运行窗口", singleNamed);
+            if (singleGenericMatch == null || singleGenericMatch.Hwnd != new IntPtr(201))
+            {
+                Console.Error.WriteLine("FAIL: Single open folder should match generic single-window explorer button.");
+                return 1;
+            }
+
+            // When two Quick-Access ("文件资源管理器") windows are open simultaneously, generic button must NOT match.
+            folders.Add(new FolderWindowEntry { Hwnd = new IntPtr(104), Title = "文件资源管理器" });
+            FolderMatchResult dupRes = TaskbarFolderMatcher.EvaluateFolderButton("文件资源管理器", folders);
+            if (dupRes.MatchedFolder != null || string.IsNullOrEmpty(dupRes.SkipReason))
+            {
+                Console.Error.WriteLine("FAIL: Ambiguous generic explorer windows should not be closed.");
+                return 1;
+            }
+
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream))
+            using (var reader = new BinaryReader(stream))
+            {
+                var session = new TraySession
+                {
+                    Search = "资源管理器", LockedName = "explorer", Pid = 42, ProcessCreated = 1234, Window = 123,
+                    Status = "已选择", Tone = (int)StatusTone.Success, HotkeyModifiers = parsedMod,
+                    HotkeyKey = (uint)parsedKey, HotkeyDisplay = HotkeyHelper.Format(parsedMod, parsedKey), MiddleClickClose = true
+                };
+                session.Write(writer);
+                stream.Position = 0;
+                TraySession restored = TraySession.Read(reader);
+                if (restored.Search != session.Search || restored.LockedName != session.LockedName
+                    || restored.Pid != session.Pid || restored.ProcessCreated != session.ProcessCreated
+                    || restored.Window != session.Window || restored.Status != session.Status || restored.Tone != session.Tone
+                    || restored.HotkeyModifiers != parsedMod || restored.HotkeyKey != (uint)parsedKey
+                    || restored.HotkeyDisplay != session.HotkeyDisplay || restored.MiddleClickClose != session.MiddleClickClose)
+                {
+                    Console.Error.WriteLine("FAIL: Tray session handoff did not preserve process selection and shortcuts.");
+                    return 1;
+                }
+            }
+
+            Console.WriteLine("PASS: ProcessInspector, fuzzy ranking, child kill, ancestry, HotkeyHelper, taskbar folder match and tray session verified.");
             return 0;
         }
     }

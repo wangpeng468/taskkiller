@@ -1001,4 +1001,107 @@ namespace XTaskKiller
             }
         }
     }
+
+    internal sealed class TrayZoomGhostForm : Form
+    {
+        private const int WS_EX_LAYERED = 0x00080000;
+        private const uint ULW_ALPHA = 0x00000002;
+        private const byte AC_SRC_OVER = 0x00;
+
+        private Bitmap _snapshot;
+
+        public TrayZoomGhostForm(Bitmap snapshot, Rectangle initialBounds, bool topMost)
+        {
+            _snapshot = snapshot;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = topMost;
+            Bounds = initialBounds;
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_LAYERED | NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE;
+                return cp;
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0014) // WM_ERASEBKGND
+            {
+                m.Result = new IntPtr(1);
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        public void EnsureReady()
+        {
+            if (!IsHandleCreated) CreateHandle();
+        }
+
+        public void RenderFrame(Rectangle bounds, byte alpha)
+        {
+            if (_snapshot == null || IsDisposed || !IsHandleCreated) return;
+            int w = Math.Max(1, bounds.Width);
+            int h = Math.Max(1, bounds.Height);
+
+            using (Bitmap frameBmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(frameBmp))
+                {
+                    g.InterpolationMode = InterpolationMode.Bilinear;
+                    g.CompositingQuality = CompositingQuality.HighSpeed;
+                    g.DrawImage(_snapshot, new Rectangle(0, 0, w, h));
+                }
+
+                IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
+                IntPtr memDc = NativeMethods.CreateCompatibleDC(screenDc);
+                IntPtr hBitmap = IntPtr.Zero;
+                IntPtr oldBitmap = IntPtr.Zero;
+                try
+                {
+                    hBitmap = frameBmp.GetHbitmap();
+                    oldBitmap = NativeMethods.SelectObject(memDc, hBitmap);
+
+                    NativeMethods.POINT topPos = new NativeMethods.POINT { X = bounds.Left, Y = bounds.Top };
+                    NativeMethods.SIZE size = new NativeMethods.SIZE { cx = w, cy = h };
+                    NativeMethods.POINT srcPos = new NativeMethods.POINT { X = 0, Y = 0 };
+                    NativeMethods.BLENDFUNCTION blend = new NativeMethods.BLENDFUNCTION
+                    {
+                        BlendOp = AC_SRC_OVER,
+                        BlendFlags = 0,
+                        SourceConstantAlpha = alpha,
+                        AlphaFormat = 0
+                    };
+
+                    NativeMethods.UpdateLayeredWindow(Handle, screenDc, ref topPos, ref size, memDc, ref srcPos, 0, ref blend, ULW_ALPHA);
+                }
+                finally
+                {
+                    if (oldBitmap != IntPtr.Zero) NativeMethods.SelectObject(memDc, oldBitmap);
+                    if (hBitmap != IntPtr.Zero) NativeMethods.DeleteObject(hBitmap);
+                    if (memDc != IntPtr.Zero) NativeMethods.DeleteDC(memDc);
+                    if (screenDc != IntPtr.Zero) NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _snapshot != null)
+            {
+                _snapshot.Dispose();
+                _snapshot = null;
+            }
+            base.Dispose(disposing);
+        }
+    }
 }

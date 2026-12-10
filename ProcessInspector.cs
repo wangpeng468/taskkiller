@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -35,8 +36,35 @@ namespace XTaskKiller
         public List<uint> ProcessIds { get; set; }
     }
 
+    public sealed class ProcessChainNode
+    {
+        public uint ProcessId { get; set; }
+        public uint ParentProcessId { get; set; }
+        public string ProcessName { get; set; }
+        public string ExecutablePath { get; set; }
+        public bool IsSystemHost { get; set; }
+        public long CreationTimeUtc { get; set; }
+    }
+
+    public sealed class ProcessAncestryResult
+    {
+        public ProcessChainNode Target { get; set; }
+        public ProcessChainNode MainProcess { get; set; }
+        public ProcessChainNode DirectLauncher { get; set; }
+        public List<ProcessChainNode> Chain { get; set; }
+    }
+
     internal static class NativeMethods
     {
+        [DllImport("kernel32.dll")]
+        public static extern IntPtr GetCurrentProcess();
+
+        [DllImport("psapi.dll")]
+        public static extern bool EmptyWorkingSet(IntPtr hProcess);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
         public const uint GA_ROOT = 2;
         public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
         public const uint PROCESS_TERMINATE = 0x0001;
@@ -133,6 +161,14 @@ namespace XTaskKiller
         public static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetProcessTimes(
+            IntPtr hProcess,
+            out long lpCreationTime,
+            out long lpExitTime,
+            out long lpKernelTime,
+            out long lpUserTime);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -170,8 +206,60 @@ namespace XTaskKiller
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern IntPtr GetModuleHandle(string lpModuleName);
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr FindWindowEx(IntPtr hwndParent, IntPtr hwndChildAfter, string lpszClass, string lpszWindow);
+
         [DllImport("user32.dll")]
         public static extern short GetAsyncKeyState(int vKey);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SIZE
+        {
+            public int cx;
+            public int cy;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        public struct BLENDFUNCTION
+        {
+            public byte BlendOp;
+            public byte BlendFlags;
+            public byte SourceConstantAlpha;
+            public byte AlphaFormat;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UpdateLayeredWindow(
+            IntPtr hwnd,
+            IntPtr hdcDst,
+            ref POINT pptDst,
+            ref SIZE psize,
+            IntPtr hdcSrc,
+            ref POINT pptSrc,
+            int crKey,
+            ref BLENDFUNCTION pblend,
+            uint dwFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        public static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+
+        [DllImport("gdi32.dll", SetLastError = true)]
+        public static extern bool DeleteObject(IntPtr hObject);
     }
 
     public static class ProcessInspector
@@ -179,6 +267,29 @@ namespace XTaskKiller
         private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
         private const int DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 = 19;
+
+        private static readonly HashSet<string> SystemLauncherHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "System",
+            "Registry",
+            "Idle",
+            "smss.exe",
+            "csrss.exe",
+            "wininit.exe",
+            "services.exe",
+            "lsass.exe",
+            "winlogon.exe",
+            "userinit.exe",
+            "svchost.exe",
+            "explorer.exe",
+            "sihost.exe",
+            "taskhostw.exe",
+            "RuntimeBroker.exe",
+            "dllhost.exe",
+            "conhost.exe",
+            "ApplicationFrameHost.exe",
+            "WmiPrvSE.exe"
+        };
 
         public static void ApplyTitleBarTheme(IntPtr hwnd, bool dark)
         {
@@ -226,6 +337,29 @@ namespace XTaskKiller
                 WindowsPrincipal principal = new WindowsPrincipal(identity);
                 return principal.IsInRole(WindowsBuiltInRole.Administrator);
             }
+        }
+
+        public static Point GetSystemTrayCenter(Point fallback)
+        {
+            try
+            {
+                IntPtr shellTray = NativeMethods.FindWindow("Shell_TrayWnd", null);
+                if (shellTray != IntPtr.Zero)
+                {
+                    IntPtr notifyWnd = NativeMethods.FindWindowEx(shellTray, IntPtr.Zero, "TrayNotifyWnd", null);
+                    NativeMethods.RECT rect;
+                    if (notifyWnd != IntPtr.Zero && NativeMethods.GetWindowRect(notifyWnd, out rect) && rect.Width > 0 && rect.Height > 0)
+                    {
+                        return new Point(rect.Left + Math.Min(36, rect.Width / 3), rect.Top + rect.Height / 2);
+                    }
+                    if (NativeMethods.GetWindowRect(shellTray, out rect) && rect.Width > 0 && rect.Height > 0)
+                    {
+                        return new Point(rect.Right - 48, rect.Top + rect.Height / 2);
+                    }
+                }
+            }
+            catch { }
+            return fallback;
         }
 
         public static TargetWindowInfo InspectAtCursor(uint selfPid, out IntPtr hitSelfRoot)
@@ -473,6 +607,105 @@ namespace XTaskKiller
             }
 
             return descendants;
+        }
+
+        internal static long QueryProcessCreationTime(uint pid)
+        {
+            IntPtr hProc = NativeMethods.OpenProcess(NativeMethods.PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero) return 0;
+            try
+            {
+                long creation, exit, kernel, user;
+                if (NativeMethods.GetProcessTimes(hProc, out creation, out exit, out kernel, out user))
+                {
+                    return creation;
+                }
+                return 0;
+            }
+            finally
+            {
+                NativeMethods.CloseHandle(hProc);
+            }
+        }
+
+        public static ProcessAncestryResult InspectProcessAncestry(uint pid)
+        {
+            ProcessAncestryResult result = new ProcessAncestryResult
+            {
+                Chain = new List<ProcessChainNode>()
+            };
+            if (pid == 0) return result;
+
+            Dictionary<uint, ProcessEntry> byPid = new Dictionary<uint, ProcessEntry>();
+            foreach (ProcessEntry p in ListRunningProcesses())
+            {
+                byPid[p.ProcessId] = p;
+            }
+
+            List<ProcessChainNode> bottomUp = new List<ProcessChainNode>();
+            HashSet<uint> visited = new HashSet<uint>();
+            uint curPid = pid;
+            long childCreateTime = 0;
+
+            for (int depth = 0; depth < 32 && curPid != 0; depth++)
+            {
+                if (!visited.Add(curPid)) break;
+
+                ProcessEntry entry;
+                if (!byPid.TryGetValue(curPid, out entry))
+                {
+                    break;
+                }
+
+                long createTime = QueryProcessCreationTime(curPid);
+                // If parent started after child, the original parent has exited and its PID was reused.
+                if (depth > 0 && childCreateTime > 0 && createTime > 0 && createTime > childCreateTime)
+                {
+                    break;
+                }
+
+                string unusedErr;
+                string exePath = QueryProcessPath(curPid, out unusedErr);
+                string procName = !string.IsNullOrEmpty(exePath) ? Path.GetFileName(exePath) : entry.ProcessName;
+
+                ProcessChainNode node = new ProcessChainNode
+                {
+                    ProcessId = curPid,
+                    ParentProcessId = entry.ParentProcessId,
+                    ProcessName = procName,
+                    ExecutablePath = exePath,
+                    IsSystemHost = SystemLauncherHosts.Contains(procName),
+                    CreationTimeUtc = createTime
+                };
+                bottomUp.Add(node);
+
+                childCreateTime = createTime;
+                curPid = entry.ParentProcessId;
+            }
+
+            if (bottomUp.Count == 0) return result;
+
+            // Reverse to root-most ancestor -> ... -> direct parent -> target process.
+            bottomUp.Reverse();
+            result.Chain = bottomUp;
+            result.Target = bottomUp[bottomUp.Count - 1];
+            if (bottomUp.Count >= 2)
+            {
+                result.DirectLauncher = bottomUp[bottomUp.Count - 2];
+            }
+
+            // Pick the highest non-system-host ancestor as the application main process.
+            ProcessChainNode mainApp = null;
+            foreach (ProcessChainNode node in bottomUp)
+            {
+                if (!node.IsSystemHost)
+                {
+                    mainApp = node;
+                    break;
+                }
+            }
+            result.MainProcess = mainApp ?? result.Target;
+            return result;
         }
 
         public static string QueryProcessPath(uint pid, out string errorMessage)

@@ -35,13 +35,12 @@ namespace XTaskKiller
     internal enum AnimKind
     {
         None,
-        CollapseToTray,
-        RestoreFromTray
+        CollapseToTray
     }
 
     public sealed class MainForm : Form
     {
-        private const int HOTKEY_ID = 0x5854;
+        private const int HOTKEY_ID = TrayHandoff.HotkeyId;
         private const int WM_HOTKEY = 0x0312;
 
         private readonly uint _selfPid = (uint)Process.GetCurrentProcess().Id;
@@ -50,6 +49,7 @@ namespace XTaskKiller
 
         private readonly HighlightOverlayForm _overlay = new HighlightOverlayForm();
         private readonly GlobalMouseHook _mouseHook;
+        private readonly TaskbarMiddleClickCloser _taskbarCloser;
         private readonly Timer _hoverTimer = new Timer();
         private readonly Timer _animTimer = new Timer();
 
@@ -58,6 +58,7 @@ namespace XTaskKiller
         private readonly ToolStripMenuItem _trayShowItem = new ToolStripMenuItem("显示主窗口");
         private readonly ToolStripMenuItem _trayPickItem = new ToolStripMenuItem("悬浮拾取窗口");
         private readonly ToolStripMenuItem _trayTopMostItem = new ToolStripMenuItem("窗口置顶");
+        private readonly ToolStripMenuItem _trayMidCloseItem = new ToolStripMenuItem("任务栏中键关单开文件夹");
         private readonly ToolStripMenuItem _trayThemeItem = new ToolStripMenuItem("切换皮肤");
         private readonly ToolStripMenuItem _trayExitItem = new ToolStripMenuItem("退出 TaskKiller");
 
@@ -96,10 +97,16 @@ namespace XTaskKiller
         private readonly RoundedCardPanel _infoCard = new RoundedCardPanel();
         private readonly TextBox _windowBox = new TextBox();
         private readonly TextBox _processBox = new TextBox();
+        private readonly TextBox _mainProcBox = new TextBox();
+        private readonly ModernButton _inspectMainButton = new ModernButton();
+        private readonly ModernButton _chainButton = new ModernButton();
+        private readonly ContextMenuStrip _chainMenu = new ContextMenuStrip();
+        private readonly ToolTip _infoToolTip = new ToolTip();
         private readonly TextBox _dirBox = new TextBox();
         private readonly TextBox _exeBox = new TextBox();
 
         private readonly ModernCheckBox _killTreeCheck = new ModernCheckBox();
+        private readonly ModernCheckBox _midCloseFolderCheck = new ModernCheckBox();
         private readonly ModernButton _openDirButton = new ModernButton();
         private readonly ModernButton _copyDirButton = new ModernButton();
         private readonly ModernButton _killButton = new ModernButton();
@@ -109,6 +116,7 @@ namespace XTaskKiller
         private List<ProcessEntry> _processSnapshot = new List<ProcessEntry>();
         private string _lockedProcessName;
         private TargetWindowInfo _currentTarget;
+        private ProcessAncestryResult _currentAncestry;
         private TargetWindowInfo _hoverCandidate;
         private IntPtr _lastPreviewHwnd = IntPtr.Zero;
         private StatusTone _statusTone = StatusTone.Secondary;
@@ -125,31 +133,39 @@ namespace XTaskKiller
         private bool _preCompactTopMost;
 
         private AnimKind _animKind = AnimKind.None;
-        private int _animStep;
-        private int _animTotalSteps;
+        private readonly Stopwatch _animStopwatch = new Stopwatch();
+        private const double CollapseAnimDurationMs = 175.0;
         private Rectangle _animStartBounds;
         private Rectangle _animEndBounds;
+        private TrayZoomGhostForm _animGhost;
+        private bool _allowExit;
+        private bool _ownsTrayRuntime;
+        private bool _preparingTray;
 
-        public MainForm()
+        public MainForm() : this(true) { }
+
+        internal MainForm(bool ownsTrayRuntime)
         {
+            _ownsTrayRuntime = ownsTrayRuntime;
             _config = HotkeyHelper.LoadOrCreateConfig(_configPath);
             Theme.IsDark = _config.DarkTheme;
 
             _mouseHook = new GlobalMouseHook(OnHoverHookLeftClick, OnHoverHookRightClick);
+            _taskbarCloser = new TaskbarMiddleClickCloser(OnTaskbarFolderClosed, OnTaskbarFolderSkipped, TrimTrayWorkingSet);
             _hoverTimer.Interval = 35;
             _hoverTimer.Tick += OnHoverTimerTick;
-            _animTimer.Interval = 14;
+            _animTimer.Interval = 10;
             _animTimer.Tick += OnAnimTimerTick;
 
             SuspendLayout();
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "TaskKiller V1.0";
+            Text = "TaskKiller V1.1";
             FormBorderStyle = FormBorderStyle.Sizable;
             MaximizeBox = false;
             KeyPreview = true;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(540, 510);
+            ClientSize = new Size(540, 539);
             Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
             TopMost = _config.TopMost;
 
@@ -293,7 +309,7 @@ namespace XTaskKiller
 
             // 2. Body Panel
             _bodyPanel.Location = new Point(0, 74);
-            _bodyPanel.Size = new Size(540, 436);
+            _bodyPanel.Size = new Size(540, 465);
             _bodyPanel.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             Controls.Add(_bodyPanel);
 
@@ -396,29 +412,74 @@ namespace XTaskKiller
 
             // 2B. Process Info Card
             _infoCard.Location = new Point(12, 228);
-            _infoCard.Size = new Size(516, 128);
+            _infoCard.Size = new Size(516, 157);
             _infoCard.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
             _bodyPanel.Controls.Add(_infoCard);
 
             AddInfoRow(_infoCard, "目标窗口", _windowBox, 10);
             AddInfoRow(_infoCard, "所属进程", _processBox, 39);
-            AddInfoRow(_infoCard, "运行目录", _dirBox, 68);
-            AddInfoRow(_infoCard, "程序路径", _exeBox, 97);
+
+            AddCardLabel(_infoCard, "主进程链", 12, 72);
+            _mainProcBox.ReadOnly = true;
+            InputFramePanel mainProcFrame = new InputFramePanel
+            {
+                Location = new Point(80, 68),
+                Size = new Size(254, 24),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+            mainProcFrame.AttachInput(_mainProcBox);
+            _inputFrames.Add(mainProcFrame);
+            _infoCard.Controls.Add(mainProcFrame);
+
+            Font miniActionFont = new Font("Microsoft YaHei UI", 8.2F, FontStyle.Bold);
+            _inspectMainButton.Text = "查看主进程";
+            _inspectMainButton.Location = new Point(340, 68);
+            _inspectMainButton.Size = new Size(84, 24);
+            _inspectMainButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _inspectMainButton.Font = miniActionFont;
+            _inspectMainButton.Variant = ButtonVariant.Accent;
+            _inspectMainButton.Click += OnInspectMainProcessClick;
+            _infoCard.Controls.Add(_inspectMainButton);
+
+            _chainButton.Text = "启动链 ▾";
+            _chainButton.Location = new Point(428, 68);
+            _chainButton.Size = new Size(76, 24);
+            _chainButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _chainButton.Font = miniActionFont;
+            _chainButton.Variant = ButtonVariant.Secondary;
+            _chainButton.Click += OnChainButtonClick;
+            _infoCard.Controls.Add(_chainButton);
+
+            _chainMenu.Font = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Regular);
+            _chainMenu.Renderer = new TrayMenuRenderer();
+
+            AddInfoRow(_infoCard, "运行目录", _dirBox, 97);
+            AddInfoRow(_infoCard, "程序路径", _exeBox, 126);
 
             // 2C. Bottom Action Area
             _killTreeCheck.Text = "结束指定进程时同时结束进程树（含子进程）";
-            _killTreeCheck.Location = new Point(14, 364);
-            _killTreeCheck.Size = new Size(340, 24);
+            _killTreeCheck.Location = new Point(14, 393);
+            _killTreeCheck.Size = new Size(292, 24);
             _killTreeCheck.Anchor = AnchorStyles.Top | AnchorStyles.Left;
-            _killTreeCheck.Font = new Font("Microsoft YaHei UI", 8.6F, FontStyle.Regular);
+            _killTreeCheck.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
             _killTreeCheck.Checked = _config.KillTree;
             _killTreeCheck.CheckedChanged += OnKillTreeChanged;
             _bodyPanel.Controls.Add(_killTreeCheck);
 
+            _midCloseFolderCheck.Text = "任务栏中键关单开文件夹";
+            _midCloseFolderCheck.Location = new Point(320, 393);
+            _midCloseFolderCheck.Size = new Size(206, 24);
+            _midCloseFolderCheck.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            _midCloseFolderCheck.Font = new Font("Microsoft YaHei UI", 8.5F, FontStyle.Regular);
+            _midCloseFolderCheck.Checked = _config.MiddleClickCloseTaskbarFolder;
+            _midCloseFolderCheck.CheckedChanged += OnMidCloseFolderChanged;
+            _infoToolTip.SetToolTip(_midCloseFolderCheck, "开启后，在任务栏未合并的独立文件夹图标上按鼠标中键可直接关闭该文件夹（合并分组不生效）");
+            _bodyPanel.Controls.Add(_midCloseFolderCheck);
+
             Font actionFont = new Font("Microsoft YaHei UI", 8.8F, FontStyle.Bold);
 
             _openDirButton.Text = "打开目录";
-            _openDirButton.Location = new Point(12, 396);
+            _openDirButton.Location = new Point(12, 425);
             _openDirButton.Size = new Size(78, 30);
             _openDirButton.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             _openDirButton.Font = actionFont;
@@ -427,7 +488,7 @@ namespace XTaskKiller
             _bodyPanel.Controls.Add(_openDirButton);
 
             _copyDirButton.Text = "复制目录";
-            _copyDirButton.Location = new Point(96, 396);
+            _copyDirButton.Location = new Point(96, 425);
             _copyDirButton.Size = new Size(78, 30);
             _copyDirButton.Anchor = AnchorStyles.Top | AnchorStyles.Left;
             _copyDirButton.Font = actionFont;
@@ -436,7 +497,7 @@ namespace XTaskKiller
             _bodyPanel.Controls.Add(_copyDirButton);
 
             _killButton.Text = "结束指定进程";
-            _killButton.Location = new Point(194, 396);
+            _killButton.Location = new Point(194, 425);
             _killButton.Size = new Size(106, 30);
             _killButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _killButton.Font = actionFont;
@@ -445,7 +506,7 @@ namespace XTaskKiller
             _bodyPanel.Controls.Add(_killButton);
 
             _killChildrenButton.Text = "结束所有子进程";
-            _killChildrenButton.Location = new Point(306, 396);
+            _killChildrenButton.Location = new Point(306, 425);
             _killChildrenButton.Size = new Size(114, 30);
             _killChildrenButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _killChildrenButton.Font = actionFont;
@@ -454,7 +515,7 @@ namespace XTaskKiller
             _bodyPanel.Controls.Add(_killChildrenButton);
 
             _killAllMatchedButton.Text = "结束全部同名";
-            _killAllMatchedButton.Location = new Point(426, 396);
+            _killAllMatchedButton.Location = new Point(426, 425);
             _killAllMatchedButton.Size = new Size(102, 30);
             _killAllMatchedButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _killAllMatchedButton.Font = actionFont;
@@ -507,17 +568,24 @@ namespace XTaskKiller
                 _topMostSwitch.Checked = !_topMostSwitch.Checked;
             };
 
+            _trayMidCloseItem.Click += delegate
+            {
+                _midCloseFolderCheck.Checked = !_midCloseFolderCheck.Checked;
+            };
+
             _trayThemeItem.Click += OnThemeToggleClick;
-            _trayExitItem.Click += delegate { Close(); };
+            _trayExitItem.Click += delegate { ExitApplication(); };
 
             _trayMenu.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular);
             _trayMenu.Renderer = new TrayMenuRenderer();
+            _trayMenu.Closed += delegate { QueueTrayHandoff(); };
             _trayMenu.Items.AddRange(new ToolStripItem[]
             {
                 _trayShowItem,
                 _trayPickItem,
                 new ToolStripSeparator(),
                 _trayTopMostItem,
+                _trayMidCloseItem,
                 _trayThemeItem,
                 new ToolStripSeparator(),
                 _trayExitItem
@@ -526,7 +594,7 @@ namespace XTaskKiller
             _trayIcon.Icon = Icon ?? SystemIcons.Application;
             _trayIcon.ContextMenuStrip = _trayMenu;
             _trayIcon.MouseClick += OnTrayIconMouseClick;
-            _trayIcon.Visible = true;
+            _trayIcon.Visible = _ownsTrayRuntime;
             SyncTrayState();
         }
 
@@ -535,6 +603,7 @@ namespace XTaskKiller
             string hk = HotkeyHelper.Format(_config.Modifiers, _config.Key);
             _trayPickItem.Text = string.Format("悬浮拾取窗口 ({0})", hk);
             _trayTopMostItem.Checked = _topMostSwitch.Checked;
+            _trayMidCloseItem.Checked = _midCloseFolderCheck.Checked;
             _trayThemeItem.Text = Theme.IsDark ? "切换为极简白皮肤" : "切换为暗夜黑皮肤";
 
             string tip = string.Format("TaskKiller - 热键 {0}", hk);
@@ -550,138 +619,281 @@ namespace XTaskKiller
             }
         }
 
-        private void CancelTrayAnimation(bool restoreBounds)
+        private void DisposeAnimGhost()
+        {
+            if (_animGhost != null)
+            {
+                if (!_animGhost.IsDisposed)
+                {
+                    _animGhost.Close();
+                    _animGhost.Dispose();
+                }
+                _animGhost = null;
+            }
+        }
+
+        private void CancelTrayAnimation()
         {
             if (_animKind == AnimKind.None) return;
-            AnimKind kind = _animKind;
             _animTimer.Stop();
             _animKind = AnimKind.None;
-
+            DisposeAnimGhost();
             Opacity = 1.0;
-            if (restoreBounds)
+        }
+
+        private Bitmap CaptureWindowBitmap()
+        {
+            int w = Math.Max(1, Width);
+            int h = Math.Max(1, Height);
+            Bitmap bmp = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            Rectangle vs = SystemInformation.VirtualScreen;
+            if (Visible && WindowState == FormWindowState.Normal && vs.Contains(Bounds))
             {
-                Bounds = kind == AnimKind.CollapseToTray ? _animStartBounds : _animEndBounds;
+                try
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.CopyFromScreen(Left, Top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+                    }
+                    return bmp;
+                }
+                catch { }
             }
-            ResumeLayout(false);
-            MinimumSize = _normalMinimumSize;
-            MaximumSize = _normalMaximumSize;
+
+            DrawToBitmap(bmp, new Rectangle(0, 0, w, h));
+            return bmp;
+        }
+
+        private Rectangle GetTrayMiniRect(int w, int h)
+        {
+            Screen primary = Screen.PrimaryScreen;
+            Rectangle bounds = primary.Bounds;
+            Rectangle wa = primary.WorkingArea;
+            Point fallback;
+            if (wa.Bottom < bounds.Bottom)
+            {
+                fallback = new Point(bounds.Right - 64, wa.Bottom + (bounds.Bottom - wa.Bottom) / 2);
+            }
+            else if (wa.Top > bounds.Top)
+            {
+                fallback = new Point(bounds.Right - 64, bounds.Top + (wa.Top - bounds.Top) / 2);
+            }
+            else if (wa.Right < bounds.Right)
+            {
+                fallback = new Point(wa.Right + (bounds.Right - wa.Right) / 2, bounds.Bottom - 48);
+            }
+            else
+            {
+                fallback = new Point(wa.Right - 64, wa.Bottom - 16);
+            }
+
+            Point center = ProcessInspector.GetSystemTrayCenter(fallback);
+            return new Rectangle(center.X - w / 2, center.Y - h / 2, w, h);
         }
 
         public void StartMinimizeToTrayAnimation()
         {
             if (_isCompactMode || _isHoverPicking) return;
-            if (_animKind != AnimKind.None) CancelTrayAnimation(restoreBounds: true);
+            if (_animKind != AnimKind.None) CancelTrayAnimation();
             if (!Visible || WindowState == FormWindowState.Minimized) return;
 
             SaveCurrentConfig();
             _animStartBounds = Bounds;
+            _animEndBounds = GetTrayMiniRect(24, 18);
 
-            Rectangle wa = Screen.FromControl(this).WorkingArea;
-            int targetW = Math.Max(180, (int)(_animStartBounds.Width * 0.42f));
-            int targetH = Math.Max(140, (int)(_animStartBounds.Height * 0.42f));
-            int targetX = _animStartBounds.X + (int)((wa.Right - _animStartBounds.Right) * 0.35f) + (_animStartBounds.Width - targetW) / 2;
-            int targetY = _animStartBounds.Y + (int)((wa.Bottom - _animStartBounds.Bottom) * 0.35f) + (_animStartBounds.Height - targetH) / 2;
-            _animEndBounds = new Rectangle(targetX, targetY, targetW, targetH);
+            Bitmap snapshot = CaptureWindowBitmap();
+            _animGhost = new TrayZoomGhostForm(snapshot, _animStartBounds, true);
+            _animGhost.EnsureReady();
+            _animGhost.RenderFrame(_animStartBounds, 255);
+            _animGhost.Show();
+            Hide();
 
-            _animStep = 0;
-            _animTotalSteps = 10;
             _animKind = AnimKind.CollapseToTray;
-
-            MinimumSize = Size.Empty;
-            MaximumSize = Size.Empty;
-            SuspendLayout();
+            _animStopwatch.Restart();
             _animTimer.Start();
         }
 
         public void ShowFromTray()
         {
-            if (_animKind == AnimKind.CollapseToTray)
+            if (_animKind != AnimKind.None)
             {
-                CancelTrayAnimation(restoreBounds: true);
+                CancelTrayAnimation();
             }
 
-            if (Visible && WindowState != FormWindowState.Minimized && _animKind == AnimKind.None)
-            {
-                Activate();
-                return;
-            }
-
-            if (_animKind == AnimKind.RestoreFromTray) return;
-
-            Opacity = 0.0;
             if (WindowState == FormWindowState.Minimized)
             {
                 WindowState = FormWindowState.Normal;
             }
-            Show();
+            Opacity = 1.0;
+            if (!Visible)
+            {
+                Show();
+            }
+            Activate();
+        }
 
-            _animEndBounds = Bounds;
-            int startW = Math.Max(200, (int)(_animEndBounds.Width * 0.90f));
-            int startH = Math.Max(180, (int)(_animEndBounds.Height * 0.90f));
-            int startX = _animEndBounds.X + (_animEndBounds.Width - startW) / 2;
-            int startY = _animEndBounds.Y + (_animEndBounds.Height - startH) / 2 + 12;
-            _animStartBounds = new Rectangle(startX, startY, startW, startH);
-
-            _animStep = 0;
-            _animTotalSteps = 7;
-            _animKind = AnimKind.RestoreFromTray;
-
-            MinimumSize = Size.Empty;
-            MaximumSize = Size.Empty;
-            SuspendLayout();
-            Bounds = _animStartBounds;
-            Opacity = 0.25;
-            _animTimer.Start();
+        public void ExitApplication()
+        {
+            _allowExit = true;
+            Close();
         }
 
         private void OnAnimTimerTick(object sender, EventArgs e)
         {
-            if (_animKind == AnimKind.None)
+            if (_animKind != AnimKind.CollapseToTray || _animGhost == null)
             {
                 _animTimer.Stop();
                 return;
             }
 
-            _animStep++;
-            double t = Math.Min(1.0, (double)_animStep / _animTotalSteps);
+            double t = Math.Min(1.0, _animStopwatch.Elapsed.TotalMilliseconds / CollapseAnimDurationMs);
+            // SmoothStep S-curve for fluid acceleration and soft settle into the system tray.
+            double ease = t * t * (3.0 - 2.0 * t);
+            Rectangle curBounds = InterpolateRect(_animStartBounds, _animEndBounds, ease);
+            byte alpha = (byte)Math.Max(10, (int)Math.Round(255.0 * (1.0 - 0.90 * ease)));
+            _animGhost.RenderFrame(curBounds, alpha);
 
-            if (_animKind == AnimKind.CollapseToTray)
+            if (t >= 1.0)
             {
-                double ease = t * t;
-                Bounds = InterpolateRect(_animStartBounds, _animEndBounds, ease);
-                Opacity = Math.Max(0.08, 1.0 - 0.92 * ease);
+                _animTimer.Stop();
+                _animKind = AnimKind.None;
+                DisposeAnimGhost();
+                QueueTrayHandoff();
+            }
+        }
 
-                if (_animStep >= _animTotalSteps)
+        private void SetTrayRuntime(bool ownsRuntime)
+        {
+            _ownsTrayRuntime = ownsRuntime;
+            _trayIcon.Visible = ownsRuntime;
+            _taskbarCloser.Enabled = ownsRuntime && _config.MiddleClickCloseTaskbarFolder;
+            if (IsHandleCreated)
+            {
+                if (ownsRuntime) RegisterCurrentHotkey(showErrorInStatus: true);
+                else NativeMethods.UnregisterHotKey(Handle, HOTKEY_ID);
+            }
+        }
+
+        private void QueueTrayHandoff()
+        {
+            if (!_uiReady || _allowExit || Visible || !IsHandleCreated || IsDisposed) return;
+            BeginInvoke((MethodInvoker)delegate
+            {
+                if (Visible || _trayMenu.Visible || _allowExit || !_ownsTrayRuntime || _preparingTray || _animKind != AnimKind.None) return;
+                _preparingTray = true;
+                TrayHandoff.Prepare(successor =>
                 {
-                    _animTimer.Stop();
-                    _animKind = AnimKind.None;
-                    Hide();
-                    Opacity = 1.0;
-                    Bounds = _animStartBounds;
-                    ResumeLayout(false);
-                    MinimumSize = _normalMinimumSize;
-                    MaximumSize = _normalMaximumSize;
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            _preparingTray = false;
+                            using (successor)
+                            {
+                                if (Visible || _trayMenu.Visible || _allowExit || _animKind != AnimKind.None) return;
+                                if (successor != null && successor.TransferOwnership(CaptureTraySession(),
+                                    () => SetTrayRuntime(false), () => SetTrayRuntime(true)))
+                                {
+                                    ExitApplication();
+                                }
+                                else
+                                {
+                                    TrimTrayWorkingSet();
+                                }
+                            }
+                        });
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        if (successor != null) successor.Dispose();
+                    }
+                });
+            });
+        }
+
+        private TraySession CaptureTraySession()
+        {
+            var session = new TraySession
+            {
+                Search = _searchBox.Text,
+                LockedName = _lockedProcessName ?? string.Empty,
+                Status = _statusLabel.Text,
+                Tone = (int)_statusTone,
+                HotkeyModifiers = _config.Modifiers,
+                HotkeyKey = (uint)_config.Key,
+                HotkeyDisplay = HotkeyHelper.Format(_config.Modifiers, _config.Key),
+                MiddleClickClose = _config.MiddleClickCloseTaskbarFolder
+            };
+            if (_currentTarget != null)
+            {
+                session.Pid = _currentTarget.ProcessId;
+                session.Window = _currentTarget.Hwnd.ToInt64();
+                session.ProcessCreated = _currentAncestry != null && _currentAncestry.Target != null
+                    ? _currentAncestry.Target.CreationTimeUtc
+                    : ProcessInspector.QueryProcessCreationTime(session.Pid);
+            }
+            return session;
+        }
+
+        internal void ResumeFromTray(TraySession session, TrayCommand command)
+        {
+            IntPtr hwnd = Handle;
+            _suppressSearchTextEvent = true;
+            _searchBox.Text = session.Search;
+            _searchBox.SelectionStart = _searchBox.TextLength;
+            _suppressSearchTextEvent = false;
+            UpdateSuggestList(session.Search);
+            SetStatus(session.Status, (StatusTone)session.Tone);
+
+            if (session.Pid != 0)
+            {
+                bool restored = false;
+                if (session.ProcessCreated != 0 && ProcessInspector.QueryProcessCreationTime(session.Pid) == session.ProcessCreated)
+                {
+                    TargetWindowInfo target = session.Window != 0
+                        ? ProcessInspector.InspectWindow(new IntPtr(session.Window))
+                        : null;
+                    if (target == null || target.ProcessId != session.Pid)
+                        target = ProcessInspector.InspectProcessById(session.Pid);
+                    if (target != null && (string.IsNullOrEmpty(session.LockedName)
+                        || string.Equals(target.ProcessName, session.LockedName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        ApplyTargetInfo(target, updateStatus: false, lockFromWindow: false);
+                        if (!string.IsNullOrEmpty(session.LockedName))
+                            LockProcessName(session.LockedName, session.Pid, syncSearchText: false, updateStatusOnFinish: false);
+                        restored = _currentTarget != null && _currentTarget.ProcessId == session.Pid
+                            && ProcessInspector.QueryProcessCreationTime(session.Pid) == session.ProcessCreated;
+                    }
+                }
+
+                if (!restored)
+                {
+                    ClearLockedState();
+                    SetStatus("原选中的进程已退出或无法核验，请重新选择", StatusTone.Warn);
                 }
             }
-            else if (_animKind == AnimKind.RestoreFromTray)
-            {
-                double inv = 1.0 - t;
-                double ease = 1.0 - inv * inv;
-                Bounds = InterpolateRect(_animStartBounds, _animEndBounds, ease);
-                Opacity = Math.Min(1.0, 0.25 + 0.75 * ease);
 
-                if (_animStep >= _animTotalSteps)
+            _uiReady = true;
+            SetTrayRuntime(true);
+            if (command == TrayCommand.Pick) BeginInvoke((MethodInvoker)StartHoverPick);
+            else if (command == TrayCommand.Menu)
+            {
+                BeginInvoke((MethodInvoker)delegate
                 {
-                    _animTimer.Stop();
-                    _animKind = AnimKind.None;
-                    Opacity = 1.0;
-                    Bounds = _animEndBounds;
-                    ResumeLayout(false);
-                    MinimumSize = _normalMinimumSize;
-                    MaximumSize = _normalMaximumSize;
-                    Activate();
-                }
+                    NativeMethods.SetForegroundWindow(hwnd);
+                    _trayMenu.Show(Cursor.Position);
+                    NativeMethods.SetForegroundWindow(_trayMenu.Handle);
+                });
             }
+        }
+
+        private void TrimTrayWorkingSet()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            BeginInvoke((MethodInvoker)delegate
+            {
+                if (!Visible) NativeMethods.EmptyWorkingSet(NativeMethods.GetCurrentProcess());
+            });
         }
 
         private static Rectangle InterpolateRect(Rectangle from, Rectangle to, double progress)
@@ -874,9 +1086,16 @@ namespace XTaskKiller
             if (!_isCompactMode || info == null) return;
             string title = string.IsNullOrWhiteSpace(info.WindowTitle) ? "(无标题)" : info.WindowTitle;
             _compactWindowLabel.Text = string.Format("窗口：{0} [{1}]", title, info.ClassName);
-            _compactProcessLabel.Text = string.Format("进程：{0}  (PID: {1})",
+
+            string procLine = string.Format("进程：{0} (PID: {1})",
                 string.IsNullOrEmpty(info.ProcessName) ? "未知进程" : info.ProcessName,
                 info.ProcessId);
+            ProcessAncestryResult ancestry = ProcessInspector.InspectProcessAncestry(info.ProcessId);
+            if (ancestry.MainProcess != null && ancestry.MainProcess.ProcessId != info.ProcessId)
+            {
+                procLine += string.Format("  ← 主: {0}", ancestry.MainProcess.ProcessName);
+            }
+            _compactProcessLabel.Text = procLine;
         }
 
         private void ExitCompactMode()
@@ -904,7 +1123,7 @@ namespace XTaskKiller
             base.OnHandleCreated(e);
             ProcessInspector.ApplyTitleBarTheme(Handle, Theme.IsDark);
             if (_suggestList.IsHandleCreated) ProcessInspector.ApplyScrollBarTheme(_suggestList.Handle, Theme.IsDark);
-            RegisterCurrentHotkey(showErrorInStatus: true);
+            if (_ownsTrayRuntime) RegisterCurrentHotkey(showErrorInStatus: true);
         }
 
         protected override void WndProc(ref Message m)
@@ -929,6 +1148,11 @@ namespace XTaskKiller
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
+            if (!_isRecordingHotkey && !_isCompactMode && keyData == (Keys.Alt | Keys.F4))
+            {
+                ExitApplication();
+                return true;
+            }
             if (!_isRecordingHotkey && !_isCompactMode && keyData == (Keys.Control | Keys.F))
             {
                 FocusAndSelectSearchBox();
@@ -1142,6 +1366,7 @@ namespace XTaskKiller
         {
             _lockedProcessName = null;
             _currentTarget = null;
+            _currentAncestry = null;
 
             _suppressInstanceChangeEvent = true;
             _instanceCombo.ClearItems();
@@ -1149,6 +1374,8 @@ namespace XTaskKiller
 
             _windowBox.Text = string.Empty;
             _processBox.Text = string.Empty;
+            _mainProcBox.Text = string.Empty;
+            _infoToolTip.SetToolTip(_mainProcBox, string.Empty);
             _dirBox.Text = string.Empty;
             _exeBox.Text = string.Empty;
 
@@ -1275,7 +1502,7 @@ namespace XTaskKiller
 
         private void StartHoverPick()
         {
-            if (_animKind != AnimKind.None) CancelTrayAnimation(restoreBounds: true);
+            if (_animKind != AnimKind.None) CancelTrayAnimation();
             if (_crosshair.IsDragging && !_isHoverPicking)
             {
                 FinishDragging();
@@ -1480,6 +1707,32 @@ namespace XTaskKiller
             if (_uiReady) SaveCurrentConfig();
         }
 
+        private void OnMidCloseFolderChanged(object sender, EventArgs e)
+        {
+            _config.MiddleClickCloseTaskbarFolder = _midCloseFolderCheck.Checked;
+            _taskbarCloser.Enabled = _midCloseFolderCheck.Checked;
+            SyncTrayState();
+            if (_uiReady) SaveCurrentConfig();
+        }
+
+        private void OnTaskbarFolderClosed(string title)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            BeginInvoke(new Action(delegate
+            {
+                SetStatus("已通过任务栏中键关闭文件夹：" + title, StatusTone.Success);
+            }));
+        }
+
+        private void OnTaskbarFolderSkipped(string reason)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            BeginInvoke(new Action(delegate
+            {
+                SetStatus(reason, StatusTone.Warn);
+            }));
+        }
+
         private void SaveCurrentConfig()
         {
             if (_isCompactMode || _animKind != AnimKind.None) return;
@@ -1495,6 +1748,7 @@ namespace XTaskKiller
             _config.DarkTheme = Theme.IsDark;
             _config.TopMost = _topMostSwitch.Checked;
             _config.KillTree = _killTreeCheck.Checked;
+            _config.MiddleClickCloseTaskbarFolder = _midCloseFolderCheck.Checked;
             HotkeyHelper.SaveConfig(_configPath, _config);
         }
 
@@ -1503,6 +1757,7 @@ namespace XTaskKiller
             base.OnShown(e);
             ProcessInspector.ApplyTitleBarTheme(Handle, Theme.IsDark);
             if (_suggestList.IsHandleCreated) ProcessInspector.ApplyScrollBarTheme(_suggestList.Handle, Theme.IsDark);
+            if (!_uiReady && _ownsTrayRuntime) _taskbarCloser.Enabled = _config.MiddleClickCloseTaskbarFolder;
             _uiReady = true;
             SaveCurrentConfig();
         }
@@ -1514,6 +1769,7 @@ namespace XTaskKiller
             {
                 SaveCurrentConfig();
                 Hide();
+                QueueTrayHandoff();
             }
         }
 
@@ -1525,7 +1781,20 @@ namespace XTaskKiller
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            if (_animKind != AnimKind.None) CancelTrayAnimation(restoreBounds: true);
+            bool altF4Exit = Visible && !_isCompactMode
+                && (ModifierKeys & Keys.Alt) != 0
+                && (NativeMethods.GetAsyncKeyState((int)Keys.F4) & 0x8000) != 0;
+
+            if (!_allowExit && !altF4Exit && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                if (_isHoverPicking) StopHoverPick(cancelled: true);
+                else if (_isCompactMode) ExitCompactMode();
+                StartMinimizeToTrayAnimation();
+                return;
+            }
+
+            CancelTrayAnimation();
             if (_isHoverPicking) StopHoverPick(cancelled: true);
             else if (_isCompactMode) ExitCompactMode();
             if (_uiReady) SaveCurrentConfig();
@@ -1616,6 +1885,8 @@ namespace XTaskKiller
                 string.IsNullOrEmpty(info.ProcessName) ? "未知进程" : info.ProcessName,
                 info.ProcessId);
 
+            UpdateAncestryDisplay(info.ProcessId);
+
             if (!string.IsNullOrEmpty(info.ExecutablePath))
             {
                 _dirBox.Text = info.RunningDirectory;
@@ -1645,12 +1916,138 @@ namespace XTaskKiller
             }
         }
 
+        private void UpdateAncestryDisplay(uint pid)
+        {
+            _currentAncestry = ProcessInspector.InspectProcessAncestry(pid);
+            if (_currentAncestry == null || _currentAncestry.Target == null)
+            {
+                _mainProcBox.Text = string.Empty;
+                _infoToolTip.SetToolTip(_mainProcBox, string.Empty);
+                return;
+            }
+
+            ProcessChainNode mainProc = _currentAncestry.MainProcess;
+            ProcessChainNode launcher = _currentAncestry.DirectLauncher;
+            int chainCount = _currentAncestry.Chain.Count;
+
+            if (mainProc != null && mainProc.ProcessId != pid)
+            {
+                string via = (launcher != null && launcher.ProcessId != mainProc.ProcessId)
+                    ? string.Format(" · 经由 {0}", launcher.ProcessName)
+                    : string.Empty;
+                _mainProcBox.Text = string.Format("{0} (PID: {1}){2}  [共{3}级]", mainProc.ProcessName, mainProc.ProcessId, via, chainCount);
+            }
+            else if (launcher != null)
+            {
+                _mainProcBox.Text = string.Format("自身即主进程 (启动自 {0} PID:{1})", launcher.ProcessName, launcher.ProcessId);
+            }
+            else
+            {
+                _mainProcBox.Text = "自身即主进程 (父进程已退出或无权限)";
+            }
+
+            List<string> tipLines = new List<string> { "进程启动链（由上至下）：" };
+            for (int i = 0; i < chainCount; i++)
+            {
+                ProcessChainNode node = _currentAncestry.Chain[i];
+                string tag = node.ProcessId == pid
+                    ? "当前"
+                    : (mainProc != null && node.ProcessId == mainProc.ProcessId
+                        ? "主进程"
+                        : (node.IsSystemHost ? "系统/外壳" : "上级"));
+                string pathPart = string.IsNullOrEmpty(node.ExecutablePath) ? string.Empty : (" - " + node.ExecutablePath);
+                tipLines.Add(string.Format("{0}{1} [{2}] {3} (PID: {4}){5}",
+                    new string(' ', i * 2),
+                    i == 0 ? "●" : "└─",
+                    tag,
+                    node.ProcessName,
+                    node.ProcessId,
+                    pathPart));
+            }
+            _infoToolTip.SetToolTip(_mainProcBox, string.Join(Environment.NewLine, tipLines.ToArray()));
+        }
+
+        private void JumpToProcessNode(ProcessChainNode node)
+        {
+            if (node == null || node.ProcessId == 0) return;
+            RefreshProcessSnapshot();
+            if (!_processSnapshot.Exists(delegate(ProcessEntry p) { return p.ProcessId == node.ProcessId; }))
+            {
+                SetStatus(string.Format("进程 [{0}] (PID: {1}) 已退出", node.ProcessName, node.ProcessId), StatusTone.Warn);
+                return;
+            }
+
+            LockProcessName(node.ProcessName, node.ProcessId, syncSearchText: true, updateStatusOnFinish: false);
+            SetStatus(string.Format("已切换查看进程：{0} (PID: {1})", node.ProcessName, node.ProcessId), StatusTone.Accent);
+        }
+
+        private void OnInspectMainProcessClick(object sender, EventArgs e)
+        {
+            if (_currentAncestry == null || _currentAncestry.MainProcess == null) return;
+            JumpToProcessNode(_currentAncestry.MainProcess);
+        }
+
+        private void OnChainButtonClick(object sender, EventArgs e)
+        {
+            if (_currentAncestry == null || _currentAncestry.Chain == null || _currentAncestry.Chain.Count == 0) return;
+
+            _chainMenu.Items.Clear();
+            uint curPid = _currentTarget != null ? _currentTarget.ProcessId : 0;
+            uint mainPid = _currentAncestry.MainProcess != null ? _currentAncestry.MainProcess.ProcessId : 0;
+
+            for (int i = 0; i < _currentAncestry.Chain.Count; i++)
+            {
+                ProcessChainNode node = _currentAncestry.Chain[i];
+                string role = node.ProcessId == curPid
+                    ? "当前"
+                    : (node.ProcessId == mainPid
+                        ? "主进程"
+                        : (node.IsSystemHost ? "系统/外壳" : "上级"));
+
+                string text = string.Format("{0}{1} [{2}] {3} (PID: {4})",
+                    i == 0 ? "" : new string(' ', Math.Min(i, 4) * 2) + "↳ ",
+                    i + 1,
+                    role,
+                    node.ProcessName,
+                    node.ProcessId);
+
+                ToolStripMenuItem item = new ToolStripMenuItem(text)
+                {
+                    Enabled = node.ProcessId != curPid && node.ProcessId != _selfPid
+                };
+                if (node.ProcessId == mainPid && mainPid != curPid)
+                {
+                    item.Font = new Font(_chainMenu.Font, FontStyle.Bold);
+                }
+                if (!string.IsNullOrEmpty(node.ExecutablePath))
+                {
+                    item.ToolTipText = node.ExecutablePath;
+                }
+                ProcessChainNode captured = node;
+                item.Click += delegate { JumpToProcessNode(captured); };
+                _chainMenu.Items.Add(item);
+            }
+
+            _chainMenu.Show(_chainButton, new Point(0, _chainButton.Height + 2));
+        }
+
         private void UpdateActionButtons()
         {
             bool hasTarget = _currentTarget != null && _currentTarget.ProcessId != 0;
             bool hasLock = !string.IsNullOrEmpty(_lockedProcessName);
             bool hasDir = hasTarget && !string.IsNullOrEmpty(_currentTarget.RunningDirectory);
+            bool hasDifferentMain = hasTarget
+                && _currentAncestry != null
+                && _currentAncestry.MainProcess != null
+                && _currentAncestry.MainProcess.ProcessId != _currentTarget.ProcessId
+                && _currentAncestry.MainProcess.ProcessId != _selfPid;
+            bool hasChain = hasTarget
+                && _currentAncestry != null
+                && _currentAncestry.Chain != null
+                && _currentAncestry.Chain.Count >= 2;
 
+            _inspectMainButton.Enabled = hasDifferentMain;
+            _chainButton.Enabled = hasChain;
             _openDirButton.Enabled = hasDir;
             _copyDirButton.Enabled = hasDir;
             _killButton.Enabled = hasTarget && hasLock;
@@ -1824,7 +2221,7 @@ namespace XTaskKiller
                     Verb = "runas"
                 };
                 Process.Start(psi);
-                Close();
+                ExitApplication();
             }
             catch
             {
@@ -1834,12 +2231,16 @@ namespace XTaskKiller
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            CancelTrayAnimation();
             StopHoverPick(cancelled: true);
             if (IsHandleCreated) NativeMethods.UnregisterHotKey(Handle, HOTKEY_ID);
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
             _trayMenu.Dispose();
+            _chainMenu.Dispose();
+            _infoToolTip.Dispose();
             _animTimer.Dispose();
+            _taskbarCloser.Dispose();
             _mouseHook.Dispose();
             _hoverTimer.Dispose();
             _overlay.Dispose();

@@ -10,13 +10,14 @@ namespace XTaskKiller
 {
     public sealed class AppConfig
     {
-        public const int CurrentLayoutVersion = 3;
+        public const int CurrentLayoutVersion = 4;
 
         public uint Modifiers { get; set; }
         public Keys Key { get; set; }
         public bool TopMost { get; set; }
         public bool KillTree { get; set; }
         public bool DarkTheme { get; set; }
+        public bool MiddleClickCloseTaskbarFolder { get; set; }
         public int? WindowX { get; set; }
         public int? WindowY { get; set; }
         public int? WindowWidth { get; set; }
@@ -31,6 +32,7 @@ namespace XTaskKiller
             TopMost = true;
             KillTree = false;
             DarkTheme = false;
+            MiddleClickCloseTaskbarFolder = true;
             LayoutVersion = CurrentLayoutVersion;
         }
     }
@@ -170,6 +172,10 @@ namespace XTaskKiller
                     {
                         cfg.KillTree = ParseBool(v, cfg.KillTree);
                     }
+                    else if (string.Equals(k, "taskbar_mid_close", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cfg.MiddleClickCloseTaskbarFolder = ParseBool(v, cfg.MiddleClickCloseTaskbarFolder);
+                    }
                     else if (string.Equals(k, "theme", StringComparison.OrdinalIgnoreCase))
                     {
                         if (string.Equals(v, "dark", StringComparison.OrdinalIgnoreCase)) cfg.DarkTheme = true;
@@ -231,6 +237,7 @@ namespace XTaskKiller
                     "hotkey=" + Format(cfg.Modifiers, cfg.Key),
                     "topmost=" + (cfg.TopMost ? "1" : "0"),
                     "kill_tree=" + (cfg.KillTree ? "1" : "0"),
+                    "taskbar_mid_close=" + (cfg.MiddleClickCloseTaskbarFolder ? "1" : "0"),
                     "maximized=" + (cfg.Maximized ? "1" : "0")
                 };
                 if (cfg.WindowX.HasValue && cfg.WindowY.HasValue)
