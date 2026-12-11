@@ -30,7 +30,7 @@ enum Id {
     instances_label, instances, window_label, window_info, process_label, process_info,
     ancestry_label, ancestry_info, main_button, chain_button, folder_label, folder_info,
     path_label, path_info, tree, middle, open_folder, copy_folder, kill_one, kill_children, kill_name,
-    compact_title, compact_process, last_control,
+    compact_title, compact_process, open_running_folder, last_control,
     menu_show = 200, menu_pick, menu_topmost, menu_middle, menu_theme, menu_exit,
     chain_first = 300
 };
@@ -91,6 +91,7 @@ struct App {
     }
 };
 
+native_handoff::Instance instance_guard;
 App app;
 LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp);
 void begin_picker(bool drag_mode);
@@ -187,6 +188,7 @@ void button_states() {
     bool selected = app.selected.id && !app.locked.empty();
     EnableWindow(app.c(instances), !app.locked.empty());
     EnableWindow(app.c(open_folder), !app.selected.path.empty());
+    EnableWindow(app.c(open_running_folder), !directory(app.selected.path).empty());
     EnableWindow(app.c(copy_folder), !app.selected.path.empty());
     EnableWindow(app.c(kill_one), selected);
     EnableWindow(app.c(kill_children), selected);
@@ -371,6 +373,13 @@ void reveal_path() {
     if (reinterpret_cast<intptr_t>(result) <= 32) app.set_status(L"无法打开运行目录。", RGB(180,45,55));
 }
 
+void open_running_directory() {
+    auto folder = directory(app.selected.path);
+    if (folder.empty()) return;
+    auto result = ShellExecuteW(app.window, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<intptr_t>(result) <= 32) app.set_status(L"无法打开运行目录。", RGB(180,45,55));
+}
+
 void terminate_selection(KillMode mode) {
     if (app.locked.empty()) return;
     auto plan = plan_kill(app.selected, mode, app.settings.tree, snapshot());
@@ -480,6 +489,7 @@ void begin_picker(bool drag_mode) {
     app.swallow_left = app.swallow_right = false;
     SetFocus(app.window);
     for (int id = drag; id < compact_title; ++id) ShowWindow(app.c(static_cast<Id>(id)), SW_HIDE);
+    ShowWindow(app.c(open_running_folder), SW_HIDE);
     ShowWindow(app.c(compact_title), SW_SHOW);
     ShowWindow(app.c(compact_process), SW_SHOW);
     SetWindowPos(app.window, HWND_TOPMOST, app.normal.left, app.normal.top, app.px(448), app.px(111), 0);
@@ -505,6 +515,7 @@ void end_picker(bool choose) {
         app.normal.left, app.normal.top, app.normal.right - app.normal.left, app.normal.bottom - app.normal.top, 0);
     for (int id = drag; id < compact_title; ++id)
         if (id != elevate || !app.elevated) ShowWindow(app.c(static_cast<Id>(id)), SW_SHOW);
+    ShowWindow(app.c(open_running_folder), SW_SHOW);
     SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     if (choose && !target.name.empty()) lock_process(target.name, target.id, target.window);
     else app.set_status(L"已停止窗口拾取。");
@@ -797,9 +808,10 @@ void relayout() {
     put(instances_label, detail_start+inset, 92, 61, 24);
     put(instances, value_left, 88, content_right-value_left, 230);
     auto row = [&](Id label, Id value, int y) {
+        int field_right = value == folder_info ? content_right-58 : content_right;
         put(label, detail_start+inset, y+3, 61, 22);
-        app.layout.fields[value-drag] = box(value_left, y, content_right, y+28);
-        put(value, value_left+8, y+4, content_right-value_left-16, 21);
+        app.layout.fields[value-drag] = box(value_left, y, field_right, y+28);
+        put(value, value_left+8, y+4, field_right-value_left-16, 21);
     };
     row(window_label, window_info, 124);
     row(process_label, process_info, 158);
@@ -807,6 +819,7 @@ void relayout() {
     put(main_button, value_left, 226, 93, 26);
     put(chain_button, value_left+100, 226, 83, 26);
     row(folder_label, folder_info, 259);
+    put(open_running_folder, content_right-50, 259, 50, 28);
     row(path_label, path_info, 293);
 
     put(tree, pad+89, 358, 138, 26);
@@ -913,7 +926,7 @@ void make_controls() {
     label(window_label,L"窗口"); edit(window_info,true);
     label(process_label,L"进程"); edit(process_info,true);
     label(ancestry_label,L"主进程链"); edit(ancestry_info,true); button(main_button,L"查看主进程"); button(chain_button,L"启动链 ▾");
-    label(folder_label,L"运行目录"); edit(folder_info,true);
+    label(folder_label,L"运行目录"); edit(folder_info,true); button(open_running_folder,L"打开");
     label(path_label,L"程序路径"); edit(path_info,true);
     check(tree,L"同时结束进程树"); check(middle,L"任务栏中键关单开文件夹");
     button(open_folder,L"打开目录"); button(copy_folder,L"复制目录");
@@ -1166,6 +1179,7 @@ void command(UINT id, UINT code) {
     case theme: tray_command(menu_theme); break;
     case tree: app.settings.tree = SendMessageW(app.c(tree), BM_GETCHECK, 0, 0) == BST_CHECKED; persist(); break;
     case open_folder: reveal_path(); break;
+    case open_running_folder: open_running_directory(); break;
     case copy_folder: copy_path(); break;
     case kill_one: terminate_selection(KillMode::selected); break;
     case kill_children: terminate_selection(KillMode::children); break;
@@ -1246,6 +1260,11 @@ bool key_message(const MSG& msg) {
 }
 
 LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
+    if (instance_guard.replacement(message)) {
+        EndMenu();
+        DestroyWindow(hwnd);
+        return 0;
+    }
     if (message == app.taskbar_created && app.taskbar_created) { notify(NIM_ADD); taskbar::refresh(); return 0; }
     switch(message) {
     case WM_SYSCOMMAND:
@@ -1472,6 +1491,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int) {
     bool from_menu = lstrcmpW(arguments,L"--tray-handoff-Menu") == 0;
     bool from_pick = lstrcmpW(arguments,L"--tray-handoff-Pick") == 0;
     bool transferred = from_menu || from_pick || lstrcmpW(arguments,L"--tray-handoff-Show") == 0;
+    app.executable = executable_path();
+    native_handoff::Session session;
+    if (!instance_guard.begin(app.executable, transferred) || (transferred && !native_handoff::receive(session)) ||
+        !instance_guard.acquire()) {
+        if (!transferred) MessageBoxW(nullptr,L"无法接替正在运行的 TaskKiller，请关闭旧实例后重试。",
+            L"TaskKiller",MB_OK | MB_ICONWARNING);
+        return 1;
+    }
     auto set_dpi = reinterpret_cast<BOOL (WINAPI*)(HANDLE)>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"SetProcessDpiAwarenessContext"));
     if (!set_dpi || !set_dpi(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) SetProcessDPIAware();
     INITCOMMONCONTROLSEX common{sizeof(common),ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
@@ -1479,7 +1506,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int) {
     app.module = instance;
     app.icon = LoadIconW(instance,MAKEINTRESOURCEW(1));
     if (!app.icon) app.icon = LoadIconW(nullptr,IDI_APPLICATION);
-    app.executable = executable_path();
     app.ini_path = directory(app.executable) + L"\\taskkiller.ini";
     app.settings = load_settings(app.ini_path);
     app.elevated = running_elevated();
@@ -1532,12 +1558,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int) {
     apply_topmost();
     app.processes = snapshot();
     fill_suggestions();
-    if (transferred) {
-        native_handoff::Session session;
-        if (!native_handoff::receive(session)) return 1;
-        restore_session(session);
-    }
+    if (transferred) restore_session(session);
     acquire_runtime();
+    if (!instance_guard.ready(app.window)) { DestroyWindow(app.window); return 1; }
     if (from_menu) {
         PostMessageW(app.window,tray_message,1,WM_RBUTTONUP);
     } else {

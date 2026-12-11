@@ -23,6 +23,23 @@ std::string utf8(const std::wstring& text);
 std::wstring utf16(const std::string& text);
 bool receive(Session& session);
 
+class Instance {
+public:
+    Instance() = default;
+    ~Instance();
+    Instance(const Instance&) = delete;
+    Instance& operator=(const Instance&) = delete;
+    bool begin(std::wstring executable, bool transferred);
+    bool acquire();
+    bool ready(HWND window);
+    bool replacement(UINT message) const { return replacement_ && message == replacement_; }
+
+private:
+    std::wstring name_;
+    HANDLE startup_ = nullptr, owner_ = nullptr;
+    UINT replacement_ = 0;
+};
+
 class Handoff {
 public:
     Handoff();

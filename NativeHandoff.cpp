@@ -6,6 +6,7 @@
 namespace native_handoff {
 namespace {
 constexpr BYTE ready_byte = 1;
+constexpr DWORD startup_timeout = 6000;
 
 struct Handle {
     HANDLE value = nullptr;
@@ -71,6 +72,67 @@ bool write_session(HANDLE pipe, const Session& s) {
         && write_bytes(pipe, &s.modifiers, sizeof(s.modifiers)) && write_bytes(pipe, &s.key, sizeof(s.key))
         && write_text(pipe, s.hotkey_display) && write_bytes(pipe, &s.middle_click, sizeof(s.middle_click));
 }
+
+bool lock_mutex(HANDLE mutex, DWORD timeout) {
+    DWORD result = WaitForSingleObject(mutex, timeout);
+    return result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+}
+
+struct Replacement {
+    const wchar_t* property;
+    UINT message;
+    Handle process;
+};
+
+BOOL CALLBACK request_replacement(HWND window, LPARAM data) {
+    auto& request = *reinterpret_cast<Replacement*>(data);
+    if (!GetPropW(window, request.property)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    request.process.value = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    PostMessageW(window, request.message, 0, 0);
+    return FALSE;
+}
+}
+
+Instance::~Instance() {
+    // Let a waiting process acquire ownership when this thread exits.
+    if (owner_) CloseHandle(owner_);
+    if (startup_) CloseHandle(startup_);
+}
+
+bool Instance::begin(std::wstring executable, bool transferred) {
+    CharLowerBuffW(executable.data(), static_cast<DWORD>(executable.size()));
+    uint64_t hash = 14695981039346656037ull;
+    for (wchar_t ch : executable) hash = (hash ^ ch) * 1099511628211ull;
+    name_ = L"XTaskKiller.Instance." + std::to_wstring(hash);
+    replacement_ = RegisterWindowMessageW(name_.c_str());
+    if (!replacement_) return false;
+
+    auto gate = L"Local\\" + name_ + L".Startup";
+    startup_ = CreateMutexExW(nullptr, gate.c_str(), 0, SYNCHRONIZE);
+    // Let an external launch take priority over a handoff that has yet to begin.
+    if (!startup_ || !lock_mutex(startup_, transferred ? 0 : startup_timeout)) return false;
+    if (transferred) return true;
+
+    Replacement request{name_.c_str(), replacement_, {}};
+    EnumWindows(request_replacement, reinterpret_cast<LPARAM>(&request));
+    return !request.process.value || WaitForSingleObject(request.process.value, startup_timeout) == WAIT_OBJECT_0;
+}
+
+bool Instance::acquire() {
+    auto owner = L"Local\\" + name_ + L".Owner";
+    owner_ = CreateMutexExW(nullptr, owner.c_str(), 0, SYNCHRONIZE);
+    return owner_ && lock_mutex(owner_, startup_timeout);
+}
+
+bool Instance::ready(HWND window) {
+    ChangeWindowMessageFilterEx(window, replacement_, MSGFLT_ALLOW, nullptr);
+    if (!SetPropW(window, name_.c_str(), reinterpret_cast<HANDLE>(1))) return false;
+    if (!ReleaseMutex(startup_)) return false;
+    CloseHandle(startup_);
+    startup_ = nullptr;
+    return true;
 }
 
 std::wstring utf16(const std::string& text) {

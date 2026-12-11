@@ -8,6 +8,7 @@ namespace {
 constexpr int hotkey_id = 0x5854;
 constexpr UINT notify_message = WM_APP + 1, handoff_message = WM_APP + 2;
 constexpr wchar_t tray_class[] = L"XTaskKiller.Tray";
+native_handoff::Instance instance_guard;
 native_handoff::Session session;
 native_handoff::Handoff handoff;
 std::mutex session_lock;
@@ -51,7 +52,7 @@ void open(const wchar_t* command) {
 }
 
 LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
-    if (message == WM_CLOSE || (message == WM_ENDSESSION && wp)) {
+    if (instance_guard.replacement(message) || message == WM_CLOSE || (message == WM_ENDSESSION && wp)) {
         PostQuitMessage(0);
         return 0;
     }
@@ -85,6 +86,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int) {
     if (argc == 3 && lstrcmpW(argv[1], L"--handoff") == 0) main_exe = argv[2];
     LocalFree(argv);
     if (main_exe.empty()) return 1;
+    if (!instance_guard.begin(main_exe, true) || !native_handoff::receive(session) || !instance_guard.acquire()) return 1;
 
     using SetContext = BOOL (WINAPI*)(HANDLE);
     auto set_context = reinterpret_cast<SetContext>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext"));
@@ -97,7 +99,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int) {
     info.lpszClassName = tray_class;
     if (!RegisterClassW(&info)) return 1;
     window = CreateWindowExW(0, tray_class, L"TaskKiller", 0, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
-    if (!window || !native_handoff::receive(session)) return 1;
+    if (!window) return 1;
 
     ExtractIconExW(main_exe.c_str(), 0, nullptr, &owned_icon, 1);
     icon.cbSize = sizeof(icon);
@@ -109,6 +111,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int) {
     auto tip = L"TaskKiller - 热键 " + native_handoff::utf16(session.hotkey_display);
     lstrcpynW(icon.szTip, tip.c_str(), ARRAYSIZE(icon.szTip));
     acquire();
+    if (!instance_guard.ready(window)) PostQuitMessage(1);
     EmptyWorkingSet(GetCurrentProcess());
 
     MSG message{};
@@ -118,5 +121,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int) {
     taskbar::stop();
     DestroyWindow(window);
     if (owned_icon) DestroyIcon(owned_icon);
-    return result < 0 ? 1 : 0;
+    return result < 0 ? 1 : static_cast<int>(message.wParam);
 }
