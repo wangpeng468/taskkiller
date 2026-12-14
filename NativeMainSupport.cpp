@@ -211,6 +211,7 @@ Settings load_settings(const std::wstring& path) {
         else if (equal(name, L"topmost")) flag(s.topmost);
         else if (equal(name, L"kill_tree")) flag(s.tree);
         else if (equal(name, L"taskbar_mid_close")) flag(s.middle);
+        else if (equal(name, L"autostart")) flag(s.autostart);
         else if (equal(name, L"window_x") && number(value, n)) { s.placement.left = n; x = true; }
         else if (equal(name, L"window_y") && number(value, n)) { s.placement.top = n; y = true; }
         else if (equal(name, L"window_w") && number(value, n)) { s.placement.right = n; width = n > 0; }
@@ -226,7 +227,7 @@ bool save_settings(const std::wstring& path, const Settings& s) {
     auto text = L"layout_version=5\r\ntheme=" + std::wstring(s.dark ? L"dark" : L"light")
         + L"\r\nhotkey=" + hotkey_text(s.modifiers, s.key) + L"\r\ntopmost=" + (s.topmost ? L"1" : L"0")
         + L"\r\nkill_tree=" + (s.tree ? L"1" : L"0") + L"\r\ntaskbar_mid_close=" + (s.middle ? L"1" : L"0")
-        + L"\r\nmaximized=0\r\n";
+        + L"\r\nautostart=" + (s.autostart ? L"1" : L"0") + L"\r\nmaximized=0\r\n";
     if (s.has_position) text += L"window_x=" + std::to_wstring(s.placement.left) + L"\r\nwindow_y=" + std::to_wstring(s.placement.top) + L"\r\n";
     if (s.has_size) text += L"window_w=" + std::to_wstring(s.placement.right) + L"\r\nwindow_h=" + std::to_wstring(s.placement.bottom) + L"\r\n";
     int size = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
@@ -242,6 +243,28 @@ bool save_settings(const std::wstring& path, const Settings& s) {
     if (written && MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
     DeleteFileW(temporary.c_str());
     return false;
+}
+
+bool set_autostart(bool enabled, const std::wstring& exe_path) {
+    constexpr wchar_t run_key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    constexpr wchar_t run_name[] = L"TaskKiller";
+    HKEY key = nullptr;
+    if (!enabled) {
+        LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, run_key, 0, KEY_SET_VALUE, &key);
+        if (status == ERROR_FILE_NOT_FOUND) return true;
+        if (status != ERROR_SUCCESS) return false;
+        LSTATUS deleted = RegDeleteValueW(key, run_name);
+        RegCloseKey(key);
+        return deleted == ERROR_SUCCESS || deleted == ERROR_FILE_NOT_FOUND;
+    }
+    if (exe_path.empty()) return false;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, run_key, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        return false;
+    std::wstring command = L"\"" + exe_path + L"\"";
+    DWORD bytes = static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t));
+    LSTATUS saved = RegSetValueExW(key, run_name, 0, REG_SZ, reinterpret_cast<const BYTE*>(command.c_str()), bytes);
+    RegCloseKey(key);
+    return saved == ERROR_SUCCESS;
 }
 
 std::vector<Process> snapshot() {
@@ -392,8 +415,14 @@ bool self_test() {
     groups = search(items, L"app");
     if (groups.size() != 3 || !equal(groups[0].name, L"app-extra.exe") || groups[1].ids.size() != 2) return false;
     Settings config;
+    if (config.autostart) return false;
     parse_hotkey(L"Ctrl + Shift + F11", config);
     if (hotkey_text(config.modifiers, config.key) != L"Ctrl + Shift + F11") return false;
+    auto ini_test = directory(executable_path()) + L"\\taskkiller-selftest-" + std::to_wstring(GetCurrentProcessId()) + L".ini";
+    config.autostart = true;
+    bool ini_ok = save_settings(ini_test, config) && load_settings(ini_test).autostart;
+    DeleteFileW(ini_test.c_str());
+    if (!ini_ok) return false;
     auto live = snapshot();
     auto own = inspect(GetCurrentProcessId(), nullptr, live);
     return own.created && equal(own.path, executable_path()) && !ancestry(own, live).empty() && taskbar::self_test();

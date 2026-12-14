@@ -20,16 +20,16 @@ constexpr wchar_t overlay_class[] = L"XTaskKiller.Outline";
 constexpr wchar_t ghost_class[] = L"XTaskKiller.Collapse";
 constexpr UINT tray_message = WM_APP + 1, status_message = WM_APP + 2, pick_message = WM_APP + 3;
 constexpr UINT pick_timer = 1, trim_timer = 2, animate_timer = 3;
-constexpr int width_min = 568, height_main = 510, status_top = 485;
+constexpr int width_min = 568, height_main = 540, status_top = 515;
 
 enum Id {
     drag = 100, elevate, status_line, hotkey_label, hotkey, topmost, theme,
     search_label, search_box, clear_search, refresh, matches,
     instances_label, instances, window_label, window_info, process_label, process_info,
     ancestry_label, ancestry_info, main_button, chain_button, folder_label, folder_info,
-    path_label, path_info, tree, middle, open_folder, copy_folder, kill_one, kill_children, kill_name,
+    path_label, path_info, tree, autostart, middle, open_folder, copy_folder, kill_one, kill_children, kill_name,
     compact_title, compact_process, open_running_folder, last_control,
-    menu_show = 200, menu_pick, menu_topmost, menu_middle, menu_theme, menu_exit,
+    menu_show = 200, menu_pick, menu_topmost, menu_autostart, menu_middle, menu_theme, menu_exit,
     chain_first = 300
 };
 
@@ -238,6 +238,7 @@ void apply_topmost() {
 void sync_checks() {
     SendMessageW(app.c(topmost), BM_SETCHECK, app.settings.topmost ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(app.c(tree), BM_SETCHECK, app.settings.tree ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(app.c(autostart), BM_SETCHECK, app.settings.autostart ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(app.c(middle), BM_SETCHECK, app.settings.middle ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
@@ -815,7 +816,7 @@ void relayout() {
     app.layout.discovery = box(pad, 46, left_end, 344);
     app.layout.detail = box(detail_start, 46, right, 344);
     app.layout.actions = box(pad, 352, right, 426);
-    app.layout.settings = box(pad, 434, right, 478);
+    app.layout.settings = box(pad, 434, right, 508);
 
     put(drag, right - (app.elevated ? 102 : 222), 8, 102, 29);
     put(elevate, right - 112, 8, 112, 29);
@@ -853,11 +854,12 @@ void relayout() {
     put(kill_name, final_action, 390, content_right-final_action, 27);
 
     put(hotkey_label, pad+inset, 448, 58, 22);
-    app.layout.fields[hotkey-drag] = box(85,442,205,470);
-    put(hotkey, 92,447,106,21);
-    put(topmost, 212,443,76,26);
-    put(middle, 294,443,190,26);
+    app.layout.fields[hotkey-drag] = box(85,442,218,470);
+    put(hotkey, 92,447,119,21);
+    put(topmost, 226,443,82,26);
     put(theme, content_right-54, 442,54,28);
+    put(autostart, pad+inset, 475, 92, 26);
+    put(middle, 126, 475, 210, 26);
     put(status_line, pad+13, status_top, width-2*pad-13, 21);
     InvalidateRect(app.window, nullptr, FALSE);
 }
@@ -949,7 +951,7 @@ void make_controls() {
     label(ancestry_label,L"主进程链"); edit(ancestry_info,true); button(main_button,L"查看主进程"); button(chain_button,L"启动链 ▾");
     label(folder_label,L"运行目录"); edit(folder_info,true); button(open_running_folder,L"打开");
     label(path_label,L"程序路径"); edit(path_info,true);
-    check(tree,L"同时结束进程树"); check(middle,L"任务栏中键关文件夹/强杀");
+    check(tree,L"同时结束进程树"); check(autostart,L"开机启动"); check(middle,L"任务栏中键关文件夹/强杀");
     button(open_folder,L"打开目录"); button(copy_folder,L"复制目录");
     button(kill_one,L"结束指定进程"); button(kill_children,L"结束所有子进程"); button(kill_name,L"结束全部同名");
     ShowWindow(label(compact_title,L""), SW_HIDE); ShowWindow(label(compact_process,L""), SW_HIDE);
@@ -998,6 +1000,7 @@ std::wstring action_text(UINT id) {
     case menu_show: return L"显示主窗口";
     case menu_pick: return L"悬浮拾取窗口 (" + hotkey_text(app.settings.modifiers, app.settings.key) + L")";
     case menu_topmost: return L"窗口置顶";
+    case menu_autostart: return L"开机启动";
     case menu_middle: return L"任务栏中键关文件夹/强杀程序";
     case menu_theme: return app.settings.dark ? L"切换为极简白皮肤" : L"切换为暗夜黑皮肤";
     case menu_exit: return L"退出 TaskKiller";
@@ -1010,7 +1013,9 @@ UINT popup(const std::vector<UINT>& items, POINT point) {
     for (UINT command : items) {
         if (!command) { AppendMenuW(menu, MF_SEPARATOR, 0, nullptr); continue; }
         auto name = action_text(command);
-        bool checked = (command == menu_topmost && app.settings.topmost) || (command == menu_middle && app.settings.middle);
+        bool checked = (command == menu_topmost && app.settings.topmost)
+            || (command == menu_autostart && app.settings.autostart)
+            || (command == menu_middle && app.settings.middle);
         MENUITEMINFOW row{};
         row.cbSize = sizeof(row);
         row.fMask = MIIM_ID | MIIM_STRING | MIIM_FTYPE | MIIM_STATE;
@@ -1041,11 +1046,25 @@ void set_middle() {
     persist();
 }
 
+void toggle_autostart() {
+    bool next = !app.settings.autostart;
+    if (!set_autostart(next, app.executable)) {
+        sync_checks();
+        app.set_status(L"无法更新开机启动设置。", RGB(180,45,55));
+        return;
+    }
+    app.settings.autostart = next;
+    sync_checks();
+    persist();
+    app.set_status(next ? L"已开启开机启动。" : L"已关闭开机启动。", app.colors.accent);
+}
+
 void tray_command(UINT command) {
     switch (command) {
     case menu_show: show_main(); break;
     case menu_pick: begin_picker(false); break;
     case menu_topmost: app.settings.topmost = !app.settings.topmost; sync_checks(); apply_topmost(); persist(); break;
+    case menu_autostart: toggle_autostart(); break;
     case menu_middle: app.settings.middle = !app.settings.middle; set_middle(); break;
     case menu_theme: app.settings.dark = !app.settings.dark; apply_theme(); persist(); break;
     case menu_exit: DestroyWindow(app.window); break;
@@ -1192,6 +1211,7 @@ void command(UINT id, UINT code) {
         }
         break;
     case topmost: tray_command(menu_topmost); break;
+    case autostart: tray_command(menu_autostart); break;
     case middle: tray_command(menu_middle); break;
     case theme: tray_command(menu_theme); break;
     case tree: app.settings.tree = SendMessageW(app.c(tree), BM_GETCHECK, 0, 0) == BST_CHECKED; persist(); break;
@@ -1410,7 +1430,7 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         if (wp == 1 && lp == WM_LBUTTONUP) show_main();
         else if (wp == 1 && (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU)) {
             POINT point{}; GetCursorPos(&point);
-            tray_command(popup({menu_show,menu_pick,0,menu_topmost,menu_middle,menu_theme,0,menu_exit},point));
+            tray_command(popup({menu_show,menu_pick,0,menu_topmost,menu_autostart,menu_middle,menu_theme,0,menu_exit},point));
             PostMessageW(hwnd,WM_NULL,0,0);
             if (!IsWindowVisible(hwnd) && !app.exiting) SetTimer(hwnd, trim_timer, 200, nullptr);
         }
@@ -1512,6 +1532,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int) {
     if (!app.icon) app.icon = LoadIconW(nullptr,IDI_APPLICATION);
     app.ini_path = directory(app.executable) + L"\\taskkiller.ini";
     app.settings = load_settings(app.ini_path);
+    set_autostart(app.settings.autostart, app.executable);
     app.elevated = running_elevated();
     app.outline_brush = CreateSolidBrush(RGB(230,36,54));
     app.taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");

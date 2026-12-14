@@ -10,7 +10,7 @@ namespace main_support {
 struct Settings {
     UINT modifiers = MOD_CONTROL | MOD_ALT;
     UINT key = 'K';
-    bool topmost = true, tree = false, dark = false, middle = true;
+    bool topmost = true, tree = false, dark = false, middle = true, autostart = false;
     RECT placement{};
     bool has_position = false, has_size = false;
 };
@@ -18,6 +18,7 @@ struct Settings {
 std::wstring hotkey_text(UINT modifiers, UINT key);
 Settings load_settings(const std::wstring& path);
 bool save_settings(const std::wstring& path, const Settings& settings);
+bool set_autostart(bool enabled, const std::wstring& exe_path);
 std::wstring executable_path();
 
 struct Process {
