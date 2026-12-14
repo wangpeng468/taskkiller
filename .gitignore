@@ -4,6 +4,9 @@
 *.ini
 *.log
 
+# Local build tools
+/.tools/
+
 # IDE / Editor
 .vs/
 *.user

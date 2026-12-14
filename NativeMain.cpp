@@ -1,5 +1,4 @@
 #include "NativeMainSupport.h"
-#include "NativeHandoff.h"
 #include "NativeTaskbar.h"
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -20,7 +19,6 @@ constexpr wchar_t app_class[] = L"XTaskKiller.Main";
 constexpr wchar_t overlay_class[] = L"XTaskKiller.Outline";
 constexpr wchar_t ghost_class[] = L"XTaskKiller.Collapse";
 constexpr UINT tray_message = WM_APP + 1, status_message = WM_APP + 2, pick_message = WM_APP + 3;
-constexpr UINT handoff_message = WM_APP + 4, start_pick_message = WM_APP + 5;
 constexpr UINT pick_timer = 1, trim_timer = 2, animate_timer = 3;
 constexpr int width_min = 568, height_main = 510, status_top = 485;
 
@@ -54,7 +52,6 @@ struct App {
     SIZE frame_size{};
     std::array<HWND, last_control - drag> controls{};
     std::wstring executable, ini_path;
-    native_handoff::Handoff handoff;
     Settings settings;
     Palette colors{};
     Layout layout;
@@ -91,13 +88,73 @@ struct App {
     }
 };
 
-native_handoff::Instance instance_guard;
+class SingleInstance {
+public:
+    ~SingleInstance() {
+        if (owner_) CloseHandle(owner_);
+        if (startup_) CloseHandle(startup_);
+    }
+    bool begin(std::wstring executable) {
+        CharLowerBuffW(executable.data(), static_cast<DWORD>(executable.size()));
+        uint64_t hash = 14695981039346656037ull;
+        for (wchar_t ch : executable) hash = (hash ^ ch) * 1099511628211ull;
+        name_ = L"XTaskKiller.Instance." + std::to_wstring(hash);
+        replacement_ = RegisterWindowMessageW(name_.c_str());
+        if (!replacement_) return false;
+        auto gate = L"Local\\" + name_ + L".Startup";
+        startup_ = CreateMutexExW(nullptr, gate.c_str(), 0, SYNCHRONIZE);
+        if (!startup_ || !lock_mutex(startup_)) return false;
+        Replacement request{name_.c_str(), replacement_, nullptr};
+        EnumWindows(request_replacement, reinterpret_cast<LPARAM>(&request));
+        bool exited = !request.process || WaitForSingleObject(request.process, 6000) == WAIT_OBJECT_0;
+        if (request.process) CloseHandle(request.process);
+        return exited;
+    }
+    bool acquire() {
+        auto owner = L"Local\\" + name_ + L".Owner";
+        owner_ = CreateMutexExW(nullptr, owner.c_str(), 0, SYNCHRONIZE);
+        return owner_ && lock_mutex(owner_);
+    }
+    bool ready(HWND window) {
+        ChangeWindowMessageFilterEx(window, replacement_, MSGFLT_ALLOW, nullptr);
+        if (!SetPropW(window, name_.c_str(), reinterpret_cast<HANDLE>(1))) return false;
+        if (!ReleaseMutex(startup_)) return false;
+        CloseHandle(startup_);
+        startup_ = nullptr;
+        return true;
+    }
+    bool replacement(UINT message) const { return replacement_ && message == replacement_; }
+
+private:
+    struct Replacement {
+        const wchar_t* property;
+        UINT message;
+        HANDLE process;
+    };
+    static bool lock_mutex(HANDLE mutex) {
+        DWORD result = WaitForSingleObject(mutex, 6000);
+        return result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+    }
+    static BOOL CALLBACK request_replacement(HWND window, LPARAM data) {
+        auto& request = *reinterpret_cast<Replacement*>(data);
+        if (!GetPropW(window, request.property)) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(window, &pid);
+        request.process = OpenProcess(SYNCHRONIZE, FALSE, pid);
+        PostMessageW(window, request.message, 0, 0);
+        return FALSE;
+    }
+    std::wstring name_;
+    HANDLE startup_ = nullptr, owner_ = nullptr;
+    UINT replacement_ = 0;
+};
+
+SingleInstance instance_guard;
 App app;
 LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp);
 void begin_picker(bool drag_mode);
 void end_picker(bool choose);
 void show_main();
-void queue_handoff();
 void on_taskbar_status(const std::wstring& message, bool closed);
 
 std::wstring control_text(HWND control) {
@@ -289,42 +346,6 @@ void lock_process(const std::wstring& name, DWORD preferred = 0, HWND pick = nul
     app.selected = inspect(app.instance_ids[choice], preferred_window, app.processes);
     update_details();
     app.set_status(app.selected.path.empty() ? L"已锁定目标。当前权限无法读取程序路径。" : L"已锁定目标，可查看目录或结束进程。", app.colors.accent);
-}
-
-native_handoff::Session capture_session() {
-    native_handoff::Session state;
-    state.search = native_handoff::utf8(control_text(app.c(search_box)));
-    state.locked_name = native_handoff::utf8(app.locked);
-    state.status = native_handoff::utf8(control_text(app.c(status_line)));
-    state.tone = app.status_color == app.colors.accent ? 2 : app.status_color ? 3 : 0;
-    state.pid = app.selected.id;
-    state.process_created = app.selected.created;
-    state.window = reinterpret_cast<intptr_t>(app.selected.window);
-    state.modifiers = app.settings.modifiers;
-    state.key = app.settings.key;
-    state.hotkey_display = native_handoff::utf8(hotkey_text(app.settings.modifiers, app.settings.key));
-    state.middle_click = app.settings.middle;
-    return state;
-}
-
-void restore_session(const native_handoff::Session& state) {
-    app.updating = true;
-    app.text(search_box, native_handoff::utf16(state.search));
-    app.updating = false;
-    if (state.pid && state.process_created) {
-        auto previous = inspect(state.pid, nullptr, app.processes);
-        auto name = native_handoff::utf16(state.locked_name);
-        if (previous.created == static_cast<uint64_t>(state.process_created)
-            && !name.empty() && equal(previous.name, name)) {
-            HWND hwnd = reinterpret_cast<HWND>(static_cast<intptr_t>(state.window));
-            lock_process(name, state.pid, hwnd);
-            if (app.selected.id != state.pid || app.selected.created != previous.created) clear_lock();
-        }
-    }
-    fill_suggestions();
-    if (state.pid && !app.selected.id) app.set_status(L"原选中的进程已退出或无法核验，请重新选择。");
-    else if (!state.status.empty()) app.set_status(native_handoff::utf16(state.status),
-        state.tone == 2 ? app.colors.accent : state.tone >= 3 ? RGB(180,70,42) : 0);
 }
 
 void commit_suggestion() {
@@ -832,10 +853,10 @@ void relayout() {
     put(kill_name, final_action, 390, content_right-final_action, 27);
 
     put(hotkey_label, pad+inset, 448, 58, 22);
-    app.layout.fields[hotkey-drag] = box(85,442,224,470);
-    put(hotkey, 92,447,125,21);
-    put(topmost, 232,443,82,26);
-    put(middle, 319,443,168,26);
+    app.layout.fields[hotkey-drag] = box(85,442,205,470);
+    put(hotkey, 92,447,106,21);
+    put(topmost, 212,443,76,26);
+    put(middle, 294,443,190,26);
     put(theme, content_right-54, 442,54,28);
     put(status_line, pad+13, status_top, width-2*pad-13, 21);
     InvalidateRect(app.window, nullptr, FALSE);
@@ -928,7 +949,7 @@ void make_controls() {
     label(ancestry_label,L"主进程链"); edit(ancestry_info,true); button(main_button,L"查看主进程"); button(chain_button,L"启动链 ▾");
     label(folder_label,L"运行目录"); edit(folder_info,true); button(open_running_folder,L"打开");
     label(path_label,L"程序路径"); edit(path_info,true);
-    check(tree,L"同时结束进程树"); check(middle,L"任务栏中键关单开文件夹");
+    check(tree,L"同时结束进程树"); check(middle,L"任务栏中键关文件夹/强杀");
     button(open_folder,L"打开目录"); button(copy_folder,L"复制目录");
     button(kill_one,L"结束指定进程"); button(kill_children,L"结束所有子进程"); button(kill_name,L"结束全部同名");
     ShowWindow(label(compact_title,L""), SW_HIDE); ShowWindow(label(compact_process,L""), SW_HIDE);
@@ -977,7 +998,7 @@ std::wstring action_text(UINT id) {
     case menu_show: return L"显示主窗口";
     case menu_pick: return L"悬浮拾取窗口 (" + hotkey_text(app.settings.modifiers, app.settings.key) + L")";
     case menu_topmost: return L"窗口置顶";
-    case menu_middle: return L"任务栏中键关单开文件夹";
+    case menu_middle: return L"任务栏中键关文件夹/强杀程序";
     case menu_theme: return app.settings.dark ? L"切换为极简白皮肤" : L"切换为暗夜黑皮肤";
     case menu_exit: return L"退出 TaskKiller";
     default: return L"";
@@ -1008,7 +1029,7 @@ UINT popup(const std::vector<UINT>& items, POINT point) {
 
 void on_taskbar_status(const std::wstring& message, bool closed) {
     std::lock_guard lock(app.report_lock);
-    app.report = closed ? L"已通过任务栏中键关闭文件夹：" + message : message;
+    app.report = message;
     app.report_success = closed;
     PostMessageW(app.window, status_message, 0, 0);
 }
@@ -1035,7 +1056,7 @@ void animate_frame() {
     ULONGLONG elapsed = GetTickCount64() - app.animation_started;
     if (elapsed >= 175) {
         close_animation();
-        queue_handoff();
+        if (!app.exiting && !IsWindowVisible(app.window)) SetTimer(app.window, trim_timer, 200, nullptr);
         return;
     }
     double t = static_cast<double>(elapsed)/175, curve = t*t*(3-2*t);
@@ -1096,14 +1117,10 @@ void hide_main(bool animate) {
     }
     ShowWindow(app.window, SW_HIDE);
     if (app.animating) SetTimer(app.window, animate_timer, 15, nullptr);
-    else { close_animation(); queue_handoff(); }
-}
-
-void queue_handoff() {
-    if (app.exiting || app.picking || app.animating || IsWindowVisible(app.window) || app.handoff.waiting()) return;
-    auto tray = directory(app.executable) + L"\\taskkiller-tray.exe";
-    if (!app.handoff.begin(app.window, handoff_message, tray, L"--handoff \"" + app.executable + L"\""))
+    else {
+        close_animation();
         SetTimer(app.window, trim_timer, 200, nullptr);
+    }
 }
 
 void show_main() {
@@ -1389,21 +1406,13 @@ LRESULT CALLBACK main_proc(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
         app.set_status(app.report, app.report_success ? app.colors.accent : RGB(190,102,25));
         return 0;
     }
-    case handoff_message:
-        if (app.exiting || app.picking || app.animating || IsWindowVisible(hwnd)) app.handoff.cancel_ready();
-        else if (app.handoff.commit(capture_session(), false, release_runtime, acquire_runtime)) DestroyWindow(hwnd);
-        else SetTimer(hwnd, trim_timer, 200, nullptr);
-        return 0;
-    case start_pick_message:
-        begin_picker(false);
-        return 0;
     case tray_message:
         if (wp == 1 && lp == WM_LBUTTONUP) show_main();
         else if (wp == 1 && (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU)) {
             POINT point{}; GetCursorPos(&point);
             tray_command(popup({menu_show,menu_pick,0,menu_topmost,menu_middle,menu_theme,0,menu_exit},point));
             PostMessageW(hwnd,WM_NULL,0,0);
-            queue_handoff();
+            if (!IsWindowVisible(hwnd) && !app.exiting) SetTimer(hwnd, trim_timer, 200, nullptr);
         }
         return 0;
     case WM_MOVE: case WM_EXITSIZEMOVE:
@@ -1488,14 +1497,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int) {
         return ok ? 0 : 1;
     }
     if (lstrcmpW(arguments,L"--probe-taskbar") == 0) return taskbar::probe() ? 0 : 1;
-    bool from_menu = lstrcmpW(arguments,L"--tray-handoff-Menu") == 0;
-    bool from_pick = lstrcmpW(arguments,L"--tray-handoff-Pick") == 0;
-    bool transferred = from_menu || from_pick || lstrcmpW(arguments,L"--tray-handoff-Show") == 0;
     app.executable = executable_path();
-    native_handoff::Session session;
-    if (!instance_guard.begin(app.executable, transferred) || (transferred && !native_handoff::receive(session)) ||
-        !instance_guard.acquire()) {
-        if (!transferred) MessageBoxW(nullptr,L"无法接替正在运行的 TaskKiller，请关闭旧实例后重试。",
+    if (!instance_guard.begin(app.executable) || !instance_guard.acquire()) {
+        MessageBoxW(nullptr,L"无法接替正在运行的 TaskKiller，请关闭旧实例后重试。",
             L"TaskKiller",MB_OK | MB_ICONWARNING);
         return 1;
     }
@@ -1532,7 +1536,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int) {
     RECT initial{saved.left,saved.top,saved.left+std::max<long>(width_min,saved.right),
         saved.top+std::max<long>(height_main,saved.bottom)};
     bool on_screen = app.settings.has_position && MonitorFromRect(&initial,MONITOR_DEFAULTTONULL);
-    app.window = CreateWindowExW(0,app_class,L"TaskKiller V1.1",style,on_screen ? saved.left : CW_USEDEFAULT,
+    app.window = CreateWindowExW(0,app_class,L"TaskKiller V1.2",style,on_screen ? saved.left : CW_USEDEFAULT,
         on_screen ? saved.top : CW_USEDEFAULT,width_min,height_main,nullptr,nullptr,instance,nullptr);
     if (!app.window) return 1;
     app.dpi = GetDpiForWindow(app.window);
@@ -1558,18 +1562,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int) {
     apply_topmost();
     app.processes = snapshot();
     fill_suggestions();
-    if (transferred) restore_session(session);
     acquire_runtime();
     if (!instance_guard.ready(app.window)) { DestroyWindow(app.window); return 1; }
-    if (from_menu) {
-        PostMessageW(app.window,tray_message,1,WM_RBUTTONUP);
-    } else {
-        ShowWindow(app.window,SW_SHOWNORMAL);
-        store_placement();
-        persist();
-        if (transferred) SetForegroundWindow(app.window);
-        if (from_pick) PostMessageW(app.window,start_pick_message,0,0);
-    }
+    ShowWindow(app.window,SW_SHOWNORMAL);
+    store_placement();
+    persist();
     MSG message{};
     int result;
     while ((result = GetMessageW(&message,nullptr,0,0)) > 0) {

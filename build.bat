@@ -20,17 +20,10 @@ if errorlevel 1 (
 )
 set "TASKKILLER_FLAGS=-target x86-windows-gnu -std=c++17 -Os -s -fno-exceptions -fno-rtti -municode -Wl,--subsystem,windows"
 "%TASKKILLER_ZIG%" c++ %TASKKILLER_FLAGS% ^
-    NativeMain.cpp NativeMainSupport.cpp NativeTaskbar.cpp NativeHandoff.cpp "%TASKKILLER_RESOURCE%" -o taskkiller.exe ^
+    NativeMain.cpp NativeMainSupport.cpp NativeTaskbar.cpp "%TASKKILLER_RESOURCE%" -o taskkiller.exe ^
     -loleacc -loleaut32 -lole32 -luser32 -lshell32 -lpsapi -lgdi32 -lcomctl32 -luxtheme -ldwmapi -ladvapi32
 set "TASKKILLER_RESULT=%ERRORLEVEL%"
 del "%TASKKILLER_RESOURCE%"
 popd
 if not "%TASKKILLER_RESULT%"=="0" exit /b %TASKKILLER_RESULT%
-pushd "%~dp0"
-"%TASKKILLER_ZIG%" c++ %TASKKILLER_FLAGS% NativeTray.cpp NativeTaskbar.cpp NativeHandoff.cpp -o taskkiller-tray.exe ^
-    -loleacc -loleaut32 -lole32 -luser32 -lshell32 -lpsapi
-set "TASKKILLER_RESULT=%ERRORLEVEL%"
-popd
-if not "%TASKKILLER_RESULT%"=="0" exit /b %TASKKILLER_RESULT%
 echo [OK] Built %~dp0taskkiller.exe
-echo [OK] Built %~dp0taskkiller-tray.exe
