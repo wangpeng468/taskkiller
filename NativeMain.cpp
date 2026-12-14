@@ -859,7 +859,7 @@ void relayout() {
     put(topmost, 226,443,82,26);
     put(theme, content_right-54, 442,54,28);
     put(autostart, pad+inset, 475, 92, 26);
-    put(middle, 126, 475, 210, 26);
+    put(middle, 126, 475, 290, 26);
     put(status_line, pad+13, status_top, width-2*pad-13, 21);
     InvalidateRect(app.window, nullptr, FALSE);
 }
@@ -951,7 +951,7 @@ void make_controls() {
     label(ancestry_label,L"主进程链"); edit(ancestry_info,true); button(main_button,L"查看主进程"); button(chain_button,L"启动链 ▾");
     label(folder_label,L"运行目录"); edit(folder_info,true); button(open_running_folder,L"打开");
     label(path_label,L"程序路径"); edit(path_info,true);
-    check(tree,L"同时结束进程树"); check(autostart,L"开机启动"); check(middle,L"任务栏中键关文件夹/强杀");
+    check(tree,L"同时结束进程树"); check(autostart,L"开机启动"); check(middle,L"任务栏中键关闭窗口 (Ctrl+中键强杀)");
     button(open_folder,L"打开目录"); button(copy_folder,L"复制目录");
     button(kill_one,L"结束指定进程"); button(kill_children,L"结束所有子进程"); button(kill_name,L"结束全部同名");
     ShowWindow(label(compact_title,L""), SW_HIDE); ShowWindow(label(compact_process,L""), SW_HIDE);
@@ -1001,7 +1001,7 @@ std::wstring action_text(UINT id) {
     case menu_pick: return L"悬浮拾取窗口 (" + hotkey_text(app.settings.modifiers, app.settings.key) + L")";
     case menu_topmost: return L"窗口置顶";
     case menu_autostart: return L"开机启动";
-    case menu_middle: return L"任务栏中键关文件夹/强杀程序";
+    case menu_middle: return L"任务栏中键关闭窗口 (Ctrl+中键强杀)";
     case menu_theme: return app.settings.dark ? L"切换为极简白皮肤" : L"切换为暗夜黑皮肤";
     case menu_exit: return L"退出 TaskKiller";
     default: return L"";

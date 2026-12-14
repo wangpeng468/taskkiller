@@ -58,6 +58,7 @@ struct Button {
 struct Click {
     Button button;
     POINT point;
+    bool force_kill = false;
 };
 
 std::mutex cache_lock;
@@ -68,7 +69,7 @@ std::optional<Button> button_down;
 std::atomic<bool> enabled{false};
 std::atomic<bool> pointer_inside{false};
 DWORD rects_updated, last_signal;
-bool swallow_up;
+bool swallow_up, down_ctrl;
 HANDLE scan_event, stop_event, worker;
 HHOOK mouse_hook;
 HWINEVENTHOOK visibility_hook, name_hook;
@@ -569,12 +570,12 @@ bool hits_child(IAccessible* acc, POINT point, LONG child) {
 }
 
 bool modified_click() {
-    for (int key : {VK_LBUTTON, VK_RBUTTON, VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN})
+    for (int key : {VK_LBUTTON, VK_RBUTTON, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN})
         if (GetAsyncKeyState(key) < 0) return true;
     return false;
 }
 
-void close_or_kill_target(HWND hwnd, DWORD expected_pid, const std::wstring& expected_title, bool folder) {
+void close_or_kill_target(HWND hwnd, DWORD expected_pid, const std::wstring& expected_title, bool folder, bool force_kill) {
     if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return;
     auto title = window_title(hwnd);
     if (title.empty()) return;
@@ -584,6 +585,17 @@ void close_or_kill_target(HWND hwnd, DWORD expected_pid, const std::wstring& exp
         return;
     }
     if (is_folder(hwnd) || is_shell_window(hwnd)) return;
+    if (!force_kill) {
+        if (PostMessageW(hwnd, WM_CLOSE, 0, 0)) {
+            report_status(L"已通过任务栏中键关闭窗口：" + title, true);
+        } else {
+            DWORD err = GetLastError();
+            report_status(err == ERROR_ACCESS_DENIED
+                ? L"权限不足，无法关闭目标窗口，请以管理员身份运行本工具。"
+                : L"无法关闭窗口：" + title, false);
+        }
+        return;
+    }
     DWORD window_pid = 0;
     GetWindowThreadProcessId(hwnd, &window_pid);
     if (!window_pid || window_pid == GetCurrentProcessId()) return;
@@ -604,7 +616,7 @@ void close_or_kill_target(HWND hwnd, DWORD expected_pid, const std::wstring& exp
     std::wstring error;
     unsigned killed = main_support::execute_kill(plan, error);
     if (killed > 0) {
-        std::wstring msg = L"已通过任务栏中键强杀程序：" + proc.name;
+        std::wstring msg = L"已通过 Ctrl+任务栏中键强杀程序：" + proc.name;
         if (killed == 1) msg += L" (PID: " + std::to_wstring(proc.id) + L")";
         else msg += L"（共结束 " + std::to_wstring(killed) + L" 个进程）";
         report_status(msg, true);
@@ -646,7 +658,7 @@ void close_expanded(const Click& click) {
             if (!title.empty() && hits_child(acc.get(), click.point, button.child)
                 && accessible_name(acc.get(), id) == button.name && has_state(acc.get(), id, STATE_SYSTEM_PRESSED)
                 && GetForegroundWindow() == current && enabled) {
-                close_or_kill_target(current, 0, title, is_folder(current));
+                close_or_kill_target(current, 0, title, is_folder(current), click.force_kill);
             }
             return;
         }
@@ -686,12 +698,14 @@ LRESULT CALLBACK on_mouse(int code, WPARAM message, LPARAM data) {
                 if (!PtInRect(&it->rect, point)) continue;
                 if (it->classic_list) {
                     if (hit != it->classic_list || modified_click()) continue;
+                    down_ctrl = GetAsyncKeyState(VK_CONTROL) < 0;
                     button_down = *it;
                     swallow_up = true;
                     return 1;
                 }
                 if (GetAncestor(hit, GA_ROOT) != it->bar) continue;
                 if (it->target && !modified_click()) {
+                    down_ctrl = GetAsyncKeyState(VK_CONTROL) < 0;
                     button_down = *it;
                     swallow_up = true;
                     return 1;
@@ -701,10 +715,12 @@ LRESULT CALLBACK on_mouse(int code, WPARAM message, LPARAM data) {
             }
             SetEvent(scan_event);
         } else if (message == WM_MBUTTONUP && swallow_up) {
+            bool ctrl = down_ctrl;
             swallow_up = false;
+            down_ctrl = false;
             if (button_down && PtInRect(&button_down->rect, point)) {
                 std::lock_guard lock(cache_lock);
-                pending = Click{std::move(*button_down), point};
+                pending = Click{std::move(*button_down), point, ctrl};
                 SetEvent(scan_event);
             }
             button_down.reset();
@@ -740,7 +756,7 @@ DWORD WINAPI work(void*) {
         }
         if (click) {
             if (click->button.classic_list) close_expanded(*click);
-            else close_or_kill_target(click->button.target, click->button.pid, click->button.title, click->button.is_folder);
+            else close_or_kill_target(click->button.target, click->button.pid, click->button.title, click->button.is_folder, click->force_kill);
         }
         scan();
         scanned = true;
@@ -783,6 +799,7 @@ void pause() {
     visibility_hook = name_hook = nullptr;
     button_down.reset();
     swallow_up = false;
+    down_ctrl = false;
     std::lock_guard lock(cache_lock);
     pending.reset();
 }
@@ -864,7 +881,7 @@ bool probe() {
                 });
                 match_target(button, targets);
                 output += L"    " + button.name + (independent ? L" => INDIVIDUAL EXPLORER BUTTON"
-                    : button.target ? (button.is_folder ? L" => MATCH FOLDER " : L" => KILL APP [" + button.exe_name + L"] ") + button.title
+                    : button.target ? (button.is_folder ? L" => MATCH FOLDER " : L" => MATCH APP [" + button.exe_name + L"] ") + button.title
                     : button.skip.empty() ? L" => IGNORE" : L" => SKIP " + button.skip)
                     + L"\r\n";
             }
